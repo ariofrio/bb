@@ -1,4 +1,4 @@
-import { useRef, useState, type KeyboardEvent } from "react";
+import { useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
   experimental_ComposerRoot as ComposerRoot,
   experimental_useComposerContributions as useComposerContributions,
@@ -9,10 +9,19 @@ import {
   type ExperimentalComposerEditor,
   type ExperimentalDroppedThreadMention,
 } from "@get-bb/plugin-sdk/app";
+import { installPluginRuntime } from "@/lib/plugin-frontend";
 import { setPluginSlotRegistrations } from "@/lib/plugin-slots";
 import { makePluginRegistrationSet } from "./plugins";
+import { isNonImeKey } from "@bb/shared-ui/lib/ime-keyboard";
 
 export const MINIMAL_COMPOSER_PLUGIN_ID = "minimal-composer";
+
+const reported: { extraState: Record<string, unknown> } = { extraState: {} };
+
+export const minimalComposerLastRender: {
+  renderer: ReturnType<typeof useComposerRenderer> | null;
+  composer: { scope: unknown; key: string } | null;
+} = { renderer: null, composer: null };
 
 function shifted(mention: ComposerMention, delta: number): ComposerMention {
   return { ...mention, from: mention.from + delta, to: mention.to + delta };
@@ -21,6 +30,10 @@ function shifted(mention: ComposerMention, delta: number): ComposerMention {
 function MinimalComposer() {
   const composer = useComposer();
   const renderer = useComposerRenderer();
+  useLayoutEffect(() => {
+    minimalComposerLastRender.renderer = renderer;
+    minimalComposerLastRender.composer = composer;
+  });
   const { popups, Popup, Actions } = useComposerContributions();
   const rootRef = useRef<HTMLFormElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -52,15 +65,7 @@ function MinimalComposer() {
   };
 
   const editor: ExperimentalComposerEditor = {
-    state: {
-      layout: "expanded",
-      isRunning: submission.isRunning ?? false,
-      isSubmitting: submission.isSubmitting ?? false,
-      isSubmittingBlocked: submission?.disabled ?? false,
-      submittingBlockedReason: submission?.disabledReason ?? null,
-      isAttaching: renderer.input.attachments?.isAttaching ?? false,
-      attachmentError: renderer.input.attachments?.error ?? null,
-    },
+    state: { ...reported.extraState, layout: "expanded" },
     insertAtCursor(value) {
       if (textareaRef.current === null) return false;
       const { from, to } = caret();
@@ -125,7 +130,7 @@ function MinimalComposer() {
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (renderer.dispatchAppCommandKey(event.nativeEvent)) return;
-    if (event.key !== "Enter" || event.shiftKey) return;
+    if (!isNonImeKey(event, "Enter") || event.shiftKey) return;
     event.preventDefault();
     if (event.metaKey || event.ctrlKey) submission.modifier?.run();
     else submission.enter.run();
@@ -141,6 +146,7 @@ function MinimalComposer() {
       }}
     >
       <ComposerRoot rootRef={rootRef} editor={editor} />
+      {renderer.input.destination}
       <textarea
         ref={textareaRef}
         aria-label={renderer.input.placeholder ?? "Message"}
@@ -159,7 +165,11 @@ function MinimalComposer() {
   );
 }
 
-export function registerMinimalComposer(): void {
+export function registerMinimalComposer({
+  extraEditorState = {},
+}: { extraEditorState?: Record<string, unknown> } = {}): void {
+  reported.extraState = extraEditorState;
+  installPluginRuntime();
   setPluginSlotRegistrations(
     MINIMAL_COMPOSER_PLUGIN_ID,
     makePluginRegistrationSet({

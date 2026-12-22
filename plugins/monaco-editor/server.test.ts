@@ -11,8 +11,8 @@ const source = {
 const storageRootPath = "/remote-storage/thread-editor-test";
 const hostId = "remote-editor-host";
 
-async function setup() {
-  const storageLocation = vi.fn(() => ({ hostId, storageRootPath }));
+async function setup(root = storageRootPath) {
+  const storageLocation = vi.fn(() => ({ hostId, storageRootPath: root }));
   const read = vi.fn(() => ({
     content: "saved text",
     contentEncoding: "utf8",
@@ -57,9 +57,37 @@ describe("thread storage host routing", () => {
     });
   });
 
+  it.each([
+    [
+      "//server/share/storage",
+      "\\\\server\\share\\storage\\notes\\document.txt",
+    ],
+    ["C:", "C:\\notes\\document.txt"],
+  ])("reads and names files under %s", async (root, expected) => {
+    const { harness, read } = await setup(root);
+    try {
+      expect(
+        await harness.callRpc("read", { source, path: "notes/document.txt" }),
+      ).toMatchObject({
+        absolutePath: expected,
+        relativePath: "notes/document.txt",
+      });
+      expect(read).toHaveBeenCalledWith({
+        hostId,
+        rootPath: root,
+        path: expected,
+      });
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
   it("lists the thread's storage host and root", async () => {
     const { harness, listPaths } = await setup();
-    const result = await harness.callRpc("tree", { source });
+    const result = await harness.callRpc("tree", {
+      source,
+      path: "notes/document.txt",
+    });
     expect(listPaths).toHaveBeenCalledWith({
       hostId,
       path: storageRootPath,

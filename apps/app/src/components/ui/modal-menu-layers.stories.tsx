@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { appToast } from "@/components/ui/app-toast";
 import { CompactSecondaryPanelShelf } from "@/components/secondary-panel/CompactSecondaryPanelShelf";
-import { AppUpdateRestartingOverlay } from "@/components/app-update/AppUpdateHost";
+import { AppUpdateRestartingOverlay } from "@/components/app-update/AppUpdateHostViews";
 import {
   Dialog,
   DialogContent,

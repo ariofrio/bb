@@ -9,7 +9,7 @@ import {
   listPluginArtifacts,
   listPluginMarketplaces,
   listPluginStateSnapshots,
-  markInstalledPluginRemoved,
+  deleteInstalledPlugin,
   noopNotifier,
   rerootServerOwnedPluginPaths,
   swapServerHostRoles,
@@ -47,7 +47,6 @@ function pathPlugin(
     rootDir,
     version: "1.0.0",
     enabled: true,
-    enabledFollowsDefault: false,
   };
 }
 
@@ -110,6 +109,7 @@ function seedPluginPaths(db: DbConnection): void {
     registrationPath: `${SOURCE_ROOT}/plugins/snapshots/server-owned/1/previous-registration.json`,
     status: "ready",
     rollbackCandidateVersion: null,
+    rollbackCandidateLabel: null,
     rollbackSourceFingerprint: null,
     rollbackBbVersion: null,
     rollbackSdkVersion: null,
@@ -335,7 +335,7 @@ describe("server move data helpers", () => {
 
   it("lists path-installed plugin sources that are still installed", () => {
     seedPluginPaths(db);
-    markInstalledPluginRemoved(db, "sibling-prefix");
+    deleteInstalledPlugin(db, "sibling-prefix");
 
     expect(
       listPathInstalledPluginSources(db).sort((left, right) =>

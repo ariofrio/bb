@@ -1,23 +1,25 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { gitBranchNameSchema, isValidGitBranchName } from "@bb/domain";
-import { diffViewedFileSchema } from "@bb/server-contract";
 import {
   GIT_DIFF_MAX_DIFF_BYTES,
   GIT_DIFF_MAX_FILE_LIST_BYTES,
   GIT_PATCHES_MAX_KEYS,
   GIT_STATUS_MAX_KEYS,
   GIT_VIEWED_MAX_PATHS,
+  gitDiffRepoSchema,
   gitDiffResultSchema,
   gitFileSideQuerySchema,
   gitFileSideResultSchema,
   gitFilesResultSchema,
   gitFilesTag,
+  gitOtherRepoChangesRowSchema,
   gitPatchResultSchema,
   gitRefsTag,
   gitStatusResultSchema,
   gitStatusRowSchema,
   gitStatusTag,
+  gitViewedFileSchema,
   gitViewedTag,
   workspaceDiffTargetSchema,
 } from "./contract.js";
@@ -41,7 +43,7 @@ const environmentInputSchema = z
 export const gitRpcContract = defineRpcContract({
   status: {
     experimental_description:
-      "Git status of each environment's workspace, keyed by environment id. Branch comparison uses the environment's merge base.",
+      "Git status of each environment's folder, keyed by environment id. Branch comparison uses the environment's merge base.",
     input: z
       .object({
         keys: z.array(z.string().min(1)).min(1).max(GIT_STATUS_MAX_KEYS),
@@ -50,9 +52,20 @@ export const gitRpcContract = defineRpcContract({
     output: z.record(z.string(), gitStatusRowSchema),
     keyTags: (key) => [gitStatusTag(key)],
   },
+  otherRepoChanges: {
+    experimental_description:
+      "Uncommitted change counts of each environment's repositories other than its main one, keyed by environment id. repos is null when the environment has none.",
+    input: z
+      .object({
+        keys: z.array(z.string().min(1)).min(1).max(GIT_STATUS_MAX_KEYS),
+      })
+      .strict(),
+    output: z.record(z.string(), gitOtherRepoChangesRowSchema),
+    keyTags: (key) => [gitFilesTag(key)],
+  },
   workspaceStatus: {
     experimental_description:
-      "Git status of one environment's workspace, compared with mergeBaseBranch when given.",
+      "Git status of one environment's folder, compared with mergeBaseBranch when given.",
     input: environmentInputSchema
       .extend({ mergeBaseBranch: gitBranchNameSchema.optional() })
       .strict(),
@@ -105,6 +118,15 @@ export const gitRpcContract = defineRpcContract({
     output: z.record(z.string(), gitPatchResultSchema),
     keyTags: () => [],
   },
+  repos: {
+    experimental_description:
+      "Git repositories of an environment: its main folder, extra folders, and repos found inside them. Empty when there are none.",
+    input: environmentInputSchema,
+    output: z
+      .object({ repos: z.array(gitDiffRepoSchema.omit({ error: true })) })
+      .strict(),
+    tags: ({ environmentId }) => [gitFilesTag(environmentId)],
+  },
   fileSide: {
     experimental_description:
       "The old or new side of one changed file, for expanding diff context.",
@@ -126,6 +148,12 @@ export const gitRpcContract = defineRpcContract({
     output: gitBranchOptionsSchema,
     tags: ({ environmentId }) => [gitRefsTag(environmentId)],
   },
+  fetchRemoteBranches: {
+    experimental_description:
+      "Start a background fetch of origin, or of the only remote when there is no origin, for an environment's repository, at most once every 30 seconds per repository. Refreshed branches arrive through branches.",
+    input: environmentInputSchema,
+    output: z.object({ ok: z.literal(true) }).strict(),
+  },
   viewed: {
     experimental_description:
       "Files marked Viewed for an environment and diff target.",
@@ -138,7 +166,7 @@ export const gitRpcContract = defineRpcContract({
           .optional(),
       })
       .strict(),
-    output: z.object({ files: z.array(diffViewedFileSchema) }).strict(),
+    output: z.object({ files: z.array(gitViewedFileSchema) }).strict(),
     tags: ({ environmentId }) => [gitViewedTag(environmentId)],
   },
   markViewed: {

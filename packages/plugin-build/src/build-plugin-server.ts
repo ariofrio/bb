@@ -9,8 +9,15 @@ import {
 } from "node:fs/promises";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { init as initModuleLexer, parse as parseModule } from "es-module-lexer";
+import {
+  init as initModuleLexer,
+  parse as parseModule,
+} from "es-module-lexer/minimal";
 import { renameIntoPlace } from "./rename-into-place.js";
+import {
+  isPluginSdkImportProvided,
+  PLUGIN_SDK_ROOT_FILTER,
+} from "./plugin-sdk-runtime.js";
 import { createPluginArtifactMeta } from "./plugin-artifact-meta.js";
 import { zodLocaleStubPlugin } from "./zod-locale-stub.mjs";
 import { zodResolutionPlugin } from "./zod-resolution.js";
@@ -37,7 +44,6 @@ export const PLUGIN_SERVER_EXTERNALS: readonly string[] = [
   "better-sqlite3",
 ];
 
-const PLUGIN_SDK_ROOT_FILTER = /^@get-bb\/plugin-sdk$|^@bb\/plugin-sdk$/;
 const PLUGIN_SDK_SUBPATH_FILTER = /^@get-bb\/plugin-sdk\//;
 const PLUGIN_SDK_SUBPATH_RESOLVE_MARK = "bb-server-sdk-subpath";
 const PLUGIN_RUNTIME_FALLBACK_RESOLVE_MARK = "bb-server-runtime-fallback";
@@ -116,7 +122,7 @@ async function transformSourceModuleLocation(
       __filename: JSON.stringify(path),
     },
   });
-  await initModuleLexer;
+  await initModuleLexer();
   const [imports] = parseModule(transformed.code);
   let code = transformed.code;
   for (const entry of [...imports].reverse()) {
@@ -179,7 +185,7 @@ export async function buildPluginServer(
       ...(format === "esm" ? { banner: { js: NODE_ESM_REQUIRE_BANNER } } : {}),
       external: PLUGIN_SERVER_EXTERNALS.filter(
         (specifier) =>
-          !PLUGIN_SDK_ROOT_FILTER.test(specifier) &&
+          !isPluginSdkImportProvided("server", specifier, []) &&
           runtimeImports[specifier] === undefined,
       ).concat(
         Object.values(runtimeImports)

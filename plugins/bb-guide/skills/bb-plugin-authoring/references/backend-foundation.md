@@ -40,7 +40,12 @@ Listeners are different: `bb.events.on`, settings `onChange`, `onDispose`, and
 
 `bb.log.debug|info|warn|error(message: string)` — goes to the server log
 (prefixed `[plugin:<id>]`) and to the per-plugin JSONL file behind
-`bb plugin logs <id> [-n N] [-f]`.
+`bb plugin logs <id> [-n N] [-f]`. The same file records bb's own lines
+about the plugin: load and reload failures (a factory throw included),
+`onInstall`, handler, hook, RPC and CLI throws, service crashes, a throwing
+`contributeInstructions` or `deriveProviderOptions`, and each host worker's
+stdout, stderr and unexpected exit. Lines for a thrown error carry its
+`stack`.
 
 ### bb.settings
 
@@ -129,11 +134,18 @@ plugin requires it.
   are capped at **256KB each** — kv is for cursors, links, and small state;
   caches and datasets go in the plugin database.
 - `bb.storage.database()` — the plugin's own better-sqlite3 database at
-  `<dataDir>/plugins/<id>/data.db` (WAL, busy_timeout 5000). Handles are
-  host-tracked and closed on reload; a closed handle throws.
+  `<dataDir>/plugins/<id>/data.db` (WAL, busy_timeout 5000). New files use
+  incremental auto_vacuum; run `PRAGMA incremental_vacuum` to return freed
+  pages, since bb never runs a full VACUUM on it. Handles are host-tracked
+  and closed on reload; a closed handle throws.
 - `bb.storage.migrate(db, statements)` — statement index = migration id;
   unapplied statements run in one transaction. **Append-only**: never
   reorder or edit shipped statements, only push new ones.
+- `bb.storage.experimental_directory()` — the plugin's own directory for
+  files, `<dataDir>/plugins/<id>/files`, created (mode 0700) on each call if
+  missing. Use it for files that don't fit kv or SQLite: credentials, caches,
+  exports, downloaded binaries. bb snapshots it with `data.db` before a git:
+  or npm: update, restores it on rollback, and deletes it on uninstall.
 
 ```ts
 const db = bb.storage.database();
@@ -151,9 +163,10 @@ the server itself. **Bind-gated** like `bb.sdk`: reading it before the server is
 listening throws, so prefer reading it from handlers, services, and timers.
 `bb.server.experimental_appUrl` gives the operator-configured public app URL,
 or `null` when `BB_APP_URL` is empty. It is not bind-gated.
-`bb.server.experimental_dataDir` gives the exact server data directory for a
-migration from BB-managed files. Do not write plugin state there. Use
-`bb.storage` for plugin-owned state.
+`bb.server.experimental_dataDir` gives the exact server data directory. It is
+read-only: use it to migrate off files bb used to manage, or to compare
+paths. Never write under it; a plugin's own files go in
+`bb.storage.experimental_directory()`.
 
 ### bb.hosts
 
@@ -214,7 +227,7 @@ A host entry that deletes a directory it owns should first call
 directory is at or under any listed directory and SIGKILLs what survives the
 grace. Each call lists process working directories once, so pass a whole batch
 in one call rather than looping. Removing a
-workspace out from under a running process otherwise leaves it alive.
+folder out from under a running process otherwise leaves it alive.
 
 The server factory calls only its own host entry:
 
@@ -317,7 +330,11 @@ artifact, including for managed Git installs, which run
 published `@get-bb/plugin-sdk/host` contract such as
 `experimental_nativeRootsHostContract` is bundled from the plugin's own SDK
 install, so that plugin lists the SDK under `dependencies`. Every provider
-plugin does this. Either way the daemon never resolves the SDK or private BB
+plugin does this. A server entry is the same: bb provides only the bare
+`@get-bb/plugin-sdk` at load time, so a runtime import of any SDK subpath
+needs the SDK under `dependencies`. `bb plugin types` reads the entries'
+imports and keeps or moves the SDK to the right field, and `--check` fails
+when it is in the wrong one. Either way the daemon never resolves the SDK or private BB
 packages from the plugin at runtime.
 
 Pure JavaScript dependencies are bundled, and host code may use Node APIs

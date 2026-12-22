@@ -4,14 +4,20 @@ import { createServer, request } from "node:http";
 import { join } from "node:path";
 import { getRequestListener } from "@hono/node-server";
 import { describe, expect, it } from "vitest";
-import { createTestAppHarness } from "../../helpers/test-app.js";
+import {
+  createTestAppHarness,
+  localAuthorization,
+} from "../../helpers/test-app.js";
 
 describe("plugin HTTP disconnect cleanup", () => {
   it.each(["before", "after"])(
     "aborts the signal and cancels a late response when first accessed %s disconnect",
     async (access) => {
       const harness = await createTestAppHarness();
-      const server = createServer(getRequestListener(harness.app.fetch));
+      const listener = getRequestListener(harness.app.fetch);
+      const server = createServer((incoming, outgoing) => {
+        void listener(incoming, outgoing);
+      });
       const root = join(harness.config.dataDir, "disconnect-plugin");
       await mkdir(root);
       await writeFile(
@@ -81,6 +87,11 @@ describe("plugin HTTP disconnect cleanup", () => {
         });
         const client = request(
           `http://127.0.0.1:${address.port}/api/v1/plugins/disconnect/http/stream?access=${access}`,
+          {
+            headers: {
+              authorization: await localAuthorization(harness.config.dataDir),
+            },
+          },
         );
         client.on("error", () => undefined);
         client.end();

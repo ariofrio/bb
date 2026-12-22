@@ -1,5 +1,6 @@
-import { resolve } from "node:path";
 import {
+  experimental_resolveHostPath as resolveHostPath,
+  experimental_getHostPathBasename as getHostPathBasename,
   PluginCliError,
   cliCommand,
   defineCli,
@@ -155,7 +156,10 @@ async function resolveClientHostId(
   if (machine !== undefined) return resolveMachineId(domain, machine);
   if (!ctx.threadId) return undefined;
   const thread = await bb.sdk.threads.get({ threadId: ctx.threadId });
-  if (!thread.environmentId) return undefined;
+  if (!thread.environmentId)
+    throw new CliError(
+      "This thread has no environment for file operations; pass --machine <name-or-id>.",
+    );
   const environment = await bb.sdk.environments.get({
     environmentId: thread.environmentId,
   });
@@ -217,8 +221,14 @@ async function writeClientFile(
   });
 }
 
+function resolveClientPath(rootPath: string, path: string): string {
+  const resolved = resolveHostPath({ rootPath, path });
+  if (resolved === null) throw new CliError(`Invalid host path: ${path}`);
+  return resolved;
+}
+
 function attachmentFileName(path: string): string {
-  return path.split(/[\\/]/).at(-1) || "attachment";
+  return getHostPathBasename(path) || "attachment";
 }
 
 async function readTextOption(
@@ -229,7 +239,7 @@ async function readTextOption(
   file: string | undefined,
 ): Promise<string | undefined> {
   if (file === undefined) return inline;
-  const path = resolve(ctx.cwd ?? process.cwd(), file);
+  const path = resolveClientPath(ctx.cwd ?? process.cwd(), file);
   try {
     const { text } = await readClientFile(bb, hostId, path);
     if (text === null) {
@@ -1208,7 +1218,7 @@ export function registerTasksCli(
           run(input, ctx) {
             return guard(async () => {
               const attachPaths = input.options.attach.map((path) =>
-                resolve(ctx.cwd ?? process.cwd(), path),
+                resolveClientPath(ctx.cwd ?? process.cwd(), path),
               );
               const descriptionFile = input.options["description-file"];
               const usesClientFiles =
@@ -2051,7 +2061,7 @@ export function registerTasksCli(
           run(input, ctx) {
             return guard(async () => {
               const ownerAddress = input.positionals["key-or-comment-id"];
-              const sourcePath = resolve(
+              const sourcePath = resolveClientPath(
                 ctx.cwd ?? process.cwd(),
                 input.options.file,
               );
@@ -2123,7 +2133,7 @@ export function registerTasksCli(
           },
           run(input, ctx) {
             return guard(async () => {
-              const outPath = resolve(
+              const outPath = resolveClientPath(
                 ctx.cwd ?? process.cwd(),
                 input.options.out,
               );

@@ -1,9 +1,21 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
 import type { PromptInput, ThreadQueuedMessage } from "@bb/domain";
-import type { SendQueuedMessageMode } from "@bb/server-contract";
+import type {
+  SendQueuedMessageMode,
+  UpdateQueuedMessageRequest,
+} from "@bb/server-contract";
 import type {
   QueuedMessageGroupBoundaryRequest,
   QueuedMessageProcessingAction,
+  QueuedMessageSendTimeRequest,
 } from "@/components/promptbox/banner/LazyQueuedMessagesList";
 import {
   useDeleteThreadQueuedMessage,
@@ -36,6 +48,7 @@ interface UseQueuedMessageActionsArgs {
   onSaveSuccess?: () => void;
   inlineEditingQueuedMessage: InlineQueuedMessageEditState | null;
   dismissInlineQueuedMessageEditor: () => void;
+  abandonInlineQueuedMessageEdit: () => void;
   activeComposerDraftInput: PromptInput[];
 }
 
@@ -48,11 +61,136 @@ interface UseQueuedMessageActionsResult {
   isUpdateQueuedMessagePending: boolean;
   sendQueuedMessageById: (args: SendQueuedMessageByIdArgs) => Promise<void>;
   handleSaveInlineQueuedMessage: () => Promise<void>;
+  handleChangeQueuedMessageSendTime: (
+    request: QueuedMessageSendTimeRequest,
+  ) => Promise<void>;
   handleDeleteQueuedMessage: (queuedMessageId: string) => void;
   handleReorderQueuedMessage: (request: QueuedMessageReorderRequest) => void;
   handleSetQueuedMessageGroupBoundary: (
     request: QueuedMessageGroupBoundaryRequest,
   ) => void;
+}
+
+function changedExecutionFields(
+  edit: InlineQueuedMessageEditState,
+  queuedMessage: ThreadQueuedMessage | undefined,
+): Pick<
+  UpdateQueuedMessageRequest,
+  "model" | "permissionMode" | "reasoningLevel" | "serviceTier"
+> {
+  return {
+    ...(edit.model === queuedMessage?.model ? {} : { model: edit.model }),
+    ...(edit.permissionMode === queuedMessage?.permissionMode
+      ? {}
+      : { permissionMode: edit.permissionMode }),
+    ...(edit.reasoningLevel === queuedMessage?.reasoningLevel
+      ? {}
+      : { reasoningLevel: edit.reasoningLevel }),
+    ...(edit.serviceTier === queuedMessage?.serviceTier
+      ? {}
+      : { serviceTier: edit.serviceTier }),
+  };
+}
+
+type ProcessingQueuedMessage =
+  UseQueuedMessageActionsResult["processingQueuedMessage"];
+type SetProcessingQueuedMessage = Dispatch<
+  SetStateAction<ProcessingQueuedMessage>
+>;
+
+async function sendQueuedMessageWithProcessing({
+  messageId,
+  mode,
+  threadId,
+  sendProcessingPersistence,
+  sendQueuedMessage,
+  onSendSuccess,
+  setProcessingQueuedMessage,
+}: {
+  messageId: string;
+  mode: SendQueuedMessageMode;
+  threadId: string;
+  sendProcessingPersistence: UseQueuedMessageActionsArgs["sendProcessingPersistence"];
+  sendQueuedMessage: Pick<
+    ReturnType<typeof useSendThreadQueuedMessage>,
+    "mutateAsync"
+  >;
+  onSendSuccess: (() => void) | undefined;
+  setProcessingQueuedMessage: SetProcessingQueuedMessage;
+}): Promise<void> {
+  setProcessingQueuedMessage({ id: messageId, action: "send" });
+  try {
+    await sendQueuedMessage.mutateAsync({
+      id: threadId,
+      mode,
+      queuedMessageId: messageId,
+    });
+    onSendSuccess?.();
+    if (mode === "steer" || sendProcessingPersistence === "clear-on-settle") {
+      setProcessingQueuedMessage((current) =>
+        current?.id === messageId ? null : current,
+      );
+    }
+  } catch (error) {
+    setProcessingQueuedMessage((current) =>
+      current?.id === messageId ? null : current,
+    );
+    throw reportMutationError({
+      error,
+      fallbackMessage: "Failed to send queued message",
+      lifecycleOperation: "send_queued_message",
+    });
+  }
+}
+
+async function saveInlineQueuedMessage({
+  edit,
+  queuedMessage,
+  input,
+  updateQueuedMessage,
+  onSaveSuccess,
+  dismissInlineQueuedMessageEditor,
+  abandonInlineQueuedMessageEdit,
+  setProcessingQueuedMessage,
+}: {
+  edit: InlineQueuedMessageEditState;
+  queuedMessage: ThreadQueuedMessage | undefined;
+  input: PromptInput[];
+  updateQueuedMessage: Pick<
+    ReturnType<typeof useUpdateThreadQueuedMessage>,
+    "mutateAsync"
+  >;
+  onSaveSuccess: (() => void) | undefined;
+  dismissInlineQueuedMessageEditor: () => void;
+  abandonInlineQueuedMessageEdit: () => void;
+  setProcessingQueuedMessage: SetProcessingQueuedMessage;
+}): Promise<void> {
+  const { expectedUpdatedAt, ownerThreadId, queuedMessageId } = edit;
+  setProcessingQueuedMessage({ id: queuedMessageId, action: "edit" });
+  try {
+    await updateQueuedMessage.mutateAsync({
+      expectedUpdatedAt,
+      id: ownerThreadId,
+      input,
+      queuedMessageId,
+      ...changedExecutionFields(edit, queuedMessage),
+    });
+    onSaveSuccess?.();
+    dismissInlineQueuedMessageEditor();
+  } catch (error) {
+    if (error instanceof BbHttpError && error.status === 404) {
+      abandonInlineQueuedMessageEdit();
+    }
+    showMutationErrorToast({
+      error,
+      fallbackMessage: "Failed to update queued message",
+      lifecycleOperation: "update_queued_message",
+    });
+  } finally {
+    setProcessingQueuedMessage((current) =>
+      current?.id === queuedMessageId ? null : current,
+    );
+  }
 }
 
 export function useQueuedMessageActions({
@@ -63,6 +201,7 @@ export function useQueuedMessageActions({
   onSaveSuccess,
   inlineEditingQueuedMessage,
   dismissInlineQueuedMessageEditor,
+  abandonInlineQueuedMessageEdit,
   activeComposerDraftInput,
 }: UseQueuedMessageActionsArgs): UseQueuedMessageActionsResult {
   const updateQueuedMessage = useUpdateThreadQueuedMessage();
@@ -71,12 +210,13 @@ export function useQueuedMessageActions({
   const reorderQueuedMessage = useReorderThreadQueuedMessage();
   const setQueuedMessageGroupBoundary =
     useSetThreadQueuedMessageGroupBoundary();
-  const [processingQueuedMessage, setProcessingQueuedMessage] = useState<{
-    action: QueuedMessageProcessingAction;
-    id: string;
-  } | null>(null);
-  const queuedMessagesRef = useRef<readonly ThreadQueuedMessage[]>([]);
-  queuedMessagesRef.current = queuedMessages;
+  const [processingQueuedMessage, setProcessingQueuedMessage] =
+    useState<ProcessingQueuedMessage>(null);
+  const queuedMessagesRef =
+    useRef<readonly ThreadQueuedMessage[]>(queuedMessages);
+  useLayoutEffect(() => {
+    queuedMessagesRef.current = queuedMessages;
+  });
 
   const displayedProcessingQueuedMessage = useMemo(
     () =>
@@ -106,32 +246,15 @@ export function useQueuedMessageActions({
         return;
       }
 
-      setProcessingQueuedMessage({ id: messageId, action: "send" });
-      try {
-        await sendQueuedMessage.mutateAsync({
-          id: threadId,
-          mode,
-          queuedMessageId: messageId,
-        });
-        onSendSuccess?.();
-        if (
-          mode === "steer" ||
-          sendProcessingPersistence === "clear-on-settle"
-        ) {
-          setProcessingQueuedMessage((current) =>
-            current?.id === messageId ? null : current,
-          );
-        }
-      } catch (error) {
-        setProcessingQueuedMessage((current) =>
-          current?.id === messageId ? null : current,
-        );
-        throw reportMutationError({
-          error,
-          fallbackMessage: "Failed to send queued message",
-          lifecycleOperation: "send_queued_message",
-        });
-      }
+      await sendQueuedMessageWithProcessing({
+        messageId,
+        mode,
+        threadId,
+        sendProcessingPersistence,
+        sendQueuedMessage,
+        onSendSuccess,
+        setProcessingQueuedMessage,
+      });
     },
     [onSendSuccess, sendProcessingPersistence, sendQueuedMessage, threadId],
   );
@@ -150,36 +273,24 @@ export function useQueuedMessageActions({
         (message) => message.id === inlineEditingQueuedMessage.queuedMessageId,
       )
     ) {
-      dismissInlineQueuedMessageEditor();
+      abandonInlineQueuedMessageEdit();
       return;
     }
-    const { expectedUpdatedAt, ownerThreadId, queuedMessageId } =
-      inlineEditingQueuedMessage;
-    setProcessingQueuedMessage({ id: queuedMessageId, action: "edit" });
-    try {
-      await updateQueuedMessage.mutateAsync({
-        expectedUpdatedAt,
-        id: ownerThreadId,
-        input: activeComposerDraftInput,
-        queuedMessageId,
-      });
-      onSaveSuccess?.();
-      dismissInlineQueuedMessageEditor();
-    } catch (error) {
-      if (error instanceof BbHttpError && error.status === 404) {
-        dismissInlineQueuedMessageEditor();
-      }
-      showMutationErrorToast({
-        error,
-        fallbackMessage: "Failed to update queued message",
-        lifecycleOperation: "update_queued_message",
-      });
-    } finally {
-      setProcessingQueuedMessage((current) =>
-        current?.id === queuedMessageId ? null : current,
-      );
-    }
+    const queuedMessage = queuedMessagesRef.current.find(
+      (message) => message.id === inlineEditingQueuedMessage.queuedMessageId,
+    );
+    await saveInlineQueuedMessage({
+      edit: inlineEditingQueuedMessage,
+      queuedMessage,
+      input: activeComposerDraftInput,
+      updateQueuedMessage,
+      onSaveSuccess,
+      dismissInlineQueuedMessageEditor,
+      abandonInlineQueuedMessageEdit,
+      setProcessingQueuedMessage,
+    });
   }, [
+    abandonInlineQueuedMessageEdit,
     activeComposerDraftInput,
     dismissInlineQueuedMessageEditor,
     inlineEditingQueuedMessage,
@@ -187,6 +298,22 @@ export function useQueuedMessageActions({
     threadId,
     updateQueuedMessage,
   ]);
+
+  const handleChangeQueuedMessageSendTime = useCallback(
+    async ({
+      expectedUpdatedAt,
+      queuedMessageId,
+      sendAt,
+    }: QueuedMessageSendTimeRequest) => {
+      await updateQueuedMessage.mutateAsync({
+        expectedUpdatedAt,
+        id: threadId,
+        queuedMessageId,
+        sendAt,
+      });
+    },
+    [threadId, updateQueuedMessage],
+  );
 
   const handleDeleteQueuedMessage = useCallback(
     (queuedMessageId: string) => {
@@ -261,6 +388,7 @@ export function useQueuedMessageActions({
     isUpdateQueuedMessagePending: updateQueuedMessage.isPending,
     sendQueuedMessageById,
     handleSaveInlineQueuedMessage,
+    handleChangeQueuedMessageSendTime,
     handleDeleteQueuedMessage,
     handleReorderQueuedMessage,
     handleSetQueuedMessageGroupBoundary,

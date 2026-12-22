@@ -3,10 +3,10 @@ import {
   buildHostDaemonWebSocketProtocols,
   HOST_DAEMON_PROTOCOL_VERSION,
 } from "@bb/host-daemon-contract";
-import { setExperiments } from "@bb/db";
 import { afterEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import { z } from "zod";
+import { isSameMachineWebSocketPeer } from "../../src/ws/compression.js";
 import {
   createTestDaemonHostKey,
   startTestServer,
@@ -60,6 +60,18 @@ function nextMessage(socket: WebSocket): Promise<string> {
   });
 }
 
+function messageContaining(socket: WebSocket, text: string): Promise<string> {
+  return new Promise((resolve) => {
+    const onMessage = (data: Buffer) => {
+      const message = data.toString("utf8");
+      if (!message.includes(text)) return;
+      socket.off("message", onMessage);
+      resolve(message);
+    };
+    socket.on("message", onMessage);
+  });
+}
+
 function timelineLikePayload(): unknown {
   return {
     rows: Array.from({ length: 1500 }, (_, index) => ({
@@ -70,6 +82,33 @@ function timelineLikePayload(): unknown {
       text: `Step ${index}: read apps/server/src/ws/hub.ts and summarize the change`,
     })),
   };
+}
+
+async function openDaemonSession(
+  running: RunningTestServer,
+): Promise<{ authorization: string; sessionId: string }> {
+  const authorization = `Bearer ${createTestDaemonHostKey({ hostId: "host-1" })}`;
+  const opened = await fetch(`${running.baseUrl}/internal/session/open`, {
+    method: "POST",
+    headers: { authorization, "content-type": "application/json" },
+    body: JSON.stringify({
+      hostId: "host-1",
+      instanceId: "instance-1",
+      hostName: "Host",
+      hasMachineCredential: false,
+      platform: "darwin",
+      dataDir: "/tmp/host-data",
+      localApiPort: null,
+      protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
+      activeThreads: [],
+      openThreadWork: [],
+    }),
+  });
+  expect(opened.status).toBe(201);
+  const { sessionId } = z
+    .object({ sessionId: z.string() })
+    .parse(await opened.json());
+  return { authorization, sessionId };
 }
 
 afterEach(async () => {
@@ -86,9 +125,9 @@ afterEach(async () => {
 describe("WebSocket compression", () => {
   it("compresses large realtime pushes and leaves small replies uncompressed", async () => {
     server = await startTestServer();
-    setExperiments(server.db, { websocketCompression: true });
     const { response, socket } = await openSocket(
       websocketUrl(server.baseUrl, "/ws"),
+      { headers: { authorization: server.localAuthorization } },
     );
     expect(socket.extensions).toContain("permessage-deflate");
 
@@ -115,67 +154,74 @@ describe("WebSocket compression", () => {
     expect(wireBytes).toBeLessThan(Buffer.byteLength(message) / 4);
   });
 
-  it("follows the experiment on each new realtime connection", async () => {
-    server = await startTestServer();
-    const realtimeUrl = websocketUrl(server.baseUrl, "/ws");
-    const putExperiment = async (websocketCompression: boolean) => {
-      const response = await fetch(
-        `${server?.baseUrl}/api/v1/settings/experiments`,
-        {
-          method: "PUT",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ websocketCompression }),
-        },
-      );
-      expect(response.status).toBe(200);
-    };
-
-    const off = await openSocket(realtimeUrl);
-    expect(off.response.headers["sec-websocket-extensions"]).toBe(undefined);
-    expect(off.socket.extensions).toBe("");
-
-    await putExperiment(true);
-    const on = await openSocket(realtimeUrl);
-    expect(on.socket.extensions).toContain("permessage-deflate");
-    expect(off.socket.extensions).toBe("");
-
-    await putExperiment(false);
-    const offAgain = await openSocket(realtimeUrl);
-    expect(offAgain.socket.extensions).toBe("");
-    expect(on.socket.extensions).toContain("permessage-deflate");
+  it("treats only unforwarded loopback peers as the same machine", () => {
+    expect(isSameMachineWebSocketPeer("127.0.0.1", false)).toBe(true);
+    expect(isSameMachineWebSocketPeer("::1", false)).toBe(true);
+    expect(isSameMachineWebSocketPeer("::ffff:127.0.0.1", false)).toBe(true);
+    expect(isSameMachineWebSocketPeer("127.0.0.1", true)).toBe(false);
+    expect(isSameMachineWebSocketPeer("192.168.4.28", false)).toBe(false);
+    expect(isSameMachineWebSocketPeer("100.84.175.40", false)).toBe(false);
+    expect(isSameMachineWebSocketPeer(undefined, false)).toBe(false);
   });
 
-  it("declines compression on terminal and daemon sockets with the experiment on", async () => {
+  it("compresses daemon and terminal sockets for a peer on another machine", async () => {
     server = await startTestServer();
-    setExperiments(server.db, { websocketCompression: true });
+    const forwarded = { "x-forwarded-for": "192.168.4.40" };
     const terminal = await openSocket(
       websocketUrl(server.baseUrl, "/ws/terminals/missing-terminal"),
+      { headers: forwarded },
+    );
+    expect(terminal.socket.extensions).toContain("permessage-deflate");
+
+    const { authorization, sessionId } = await openDaemonSession(server);
+    const daemon = await openSocket(
+      websocketUrl(server.baseUrl, `/internal/ws?sessionId=${sessionId}`),
+      {
+        headers: { authorization, ...forwarded },
+        protocols: buildHostDaemonWebSocketProtocols(),
+      },
+    );
+    expect(daemon.socket.extensions).toContain("permessage-deflate");
+
+    const requests = Array.from({ length: 400 }, (_, index) => ({
+      threadId: `thr_${index}`,
+      providerId: "claude-code",
+      providerThreadId: `provider-thread-${index}`,
+      providerRequestId: `provider-request-${index}`,
+    }));
+    const before = daemon.response.socket.bytesRead;
+    const received = messageContaining(
+      daemon.socket,
+      '"type":"interactive-requests.end"',
+    );
+    expect(
+      server.hub.sendDaemonSessionMessage(sessionId, {
+        type: "interactive-requests.end",
+        requests,
+        reason: "test",
+      }),
+    ).toBe(true);
+    const frame = await received;
+    expect(JSON.parse(frame)).toMatchObject({
+      message: { type: "interactive-requests.end", requests },
+    });
+    expect(daemon.response.socket.bytesRead - before).toBeLessThan(
+      Buffer.byteLength(frame) / 4,
+    );
+  });
+
+  it("declines compression on terminal and daemon sockets from the same machine", async () => {
+    server = await startTestServer();
+    const terminal = await openSocket(
+      websocketUrl(server.baseUrl, "/ws/terminals/missing-terminal"),
+      { headers: { authorization: server.localAuthorization } },
     );
     expect(terminal.response.headers["sec-websocket-extensions"]).toBe(
       undefined,
     );
     expect(terminal.socket.extensions).toBe("");
 
-    const authorization = `Bearer ${createTestDaemonHostKey({ hostId: "host-1" })}`;
-    const opened = await fetch(`${server.baseUrl}/internal/session/open`, {
-      method: "POST",
-      headers: { authorization, "content-type": "application/json" },
-      body: JSON.stringify({
-        hostId: "host-1",
-        instanceId: "instance-1",
-        hostName: "Host",
-        hasMachineCredential: false,
-        platform: "darwin",
-        dataDir: "/tmp/host-data",
-        localApiPort: null,
-        protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
-        activeThreads: [],
-      }),
-    });
-    expect(opened.status).toBe(201);
-    const { sessionId } = z
-      .object({ sessionId: z.string() })
-      .parse(await opened.json());
+    const { authorization, sessionId } = await openDaemonSession(server);
     const daemon = await openSocket(
       websocketUrl(server.baseUrl, `/internal/ws?sessionId=${sessionId}`),
       {

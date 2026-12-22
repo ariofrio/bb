@@ -1,4 +1,6 @@
 import type { ReactNode } from "react";
+import { cn } from "@bb/shared-ui/lib/utils";
+import { Skeleton } from "@bb/shared-ui/skeleton";
 import { PluginDisplayName } from "./PluginNameTag";
 import {
   ResourceBrowseCard,
@@ -8,6 +10,7 @@ import type { PluginCatalogSearchEntry } from "@/hooks/queries/plugin-catalog-qu
 import { PluginAuthorAvatar } from "./PluginAuthorAvatar";
 import { PluginAuthorLink } from "./PluginAuthorLink";
 import { pluginAuthorGithub } from "./plugin-marketplace-author";
+import { isOfficialMarketplace } from "@/lib/official-plugins";
 
 export function PluginCardGrid({ children }: { children: ReactNode }) {
   return (
@@ -17,10 +20,34 @@ export function PluginCardGrid({ children }: { children: ReactNode }) {
   );
 }
 
+export function PluginCardSkeleton() {
+  return (
+    <div
+      aria-hidden
+      className="grid h-full min-h-36 w-full grid-rows-[auto_1fr_auto] gap-y-2 rounded-xl border border-border bg-card p-3"
+    >
+      <div className="flex min-w-0 items-center gap-3">
+        <Skeleton className="size-6 shrink-0 rounded-md" />
+        <Skeleton className="h-3.5 w-32 max-w-full" />
+      </div>
+      <div className="min-h-[2lh] space-y-1.5 self-center text-sm">
+        <Skeleton className="h-3 w-full" />
+        <Skeleton className="h-3 w-4/5" />
+      </div>
+      <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-2">
+        <Skeleton className="h-3 w-24" />
+        <Skeleton className="h-3 w-10" />
+      </div>
+    </div>
+  );
+}
+
 interface PluginCardProps {
   title: string;
+  titleDetail?: ReactNode;
   description: ReactNode;
   descriptionLines?: 2 | 3 | "expandable";
+  density?: "default" | "compact";
   disabled?: boolean;
   leading: ReactNode;
   byline: ReactNode;
@@ -32,15 +59,24 @@ interface PluginCardProps {
 export function PluginCard({
   byline,
   footerAction,
+  density = "default",
   ...props
 }: PluginCardProps) {
+  const compact = density === "compact";
   return (
     <ResourceBrowseCard
       {...props}
-      className="h-full min-h-36 grid-cols-[minmax(0,1fr)_0px] gap-x-0 gap-y-2 rounded-xl p-3"
+      className={
+        compact
+          ? "h-full min-h-0 grid-cols-[minmax(0,1fr)_0px] gap-x-0 gap-y-2 rounded-lg px-3.5 py-2.5"
+          : "h-full min-h-36 grid-cols-[minmax(0,1fr)_0px] gap-x-0 gap-y-2 rounded-xl p-3"
+      }
       leadingClassName="size-6"
+      descriptionAlign={compact ? "start" : "center"}
       description={
-        <span className="block min-h-[2lh]">{props.description}</span>
+        <span className={cn("block", !compact && "min-h-[2lh]")}>
+          {props.description}
+        </span>
       }
       title={
         <PluginDisplayName
@@ -49,7 +85,12 @@ export function PluginCard({
         />
       }
       footer={
-        <div className="flex min-w-0 items-center justify-between gap-2 border-t border-border/60 pt-2 text-xs text-subtle-foreground">
+        <div
+          className={cn(
+            "flex min-w-0 items-center justify-between gap-2 border-t border-border/60 text-xs text-subtle-foreground",
+            compact ? "pt-1" : "pt-2",
+          )}
+        >
           <span className="min-w-0 truncate">{byline}</span>
           <span className="pointer-events-auto shrink-0">{footerAction}</span>
         </div>
@@ -92,7 +133,7 @@ interface PluginCardAuthorProps {
 }
 
 function pluginCardAuthorName(entry: PluginCardAuthorProps["entry"]): string {
-  return entry.marketplace === "bb-official"
+  return isOfficialMarketplace(entry.marketplace)
     ? "BB Official"
     : (entry.author?.name ?? entry.publisherLabel);
 }
@@ -102,7 +143,7 @@ export function PluginCardAuthorAvatar({ entry }: PluginCardAuthorProps) {
     <PluginAuthorAvatar
       name={pluginCardAuthorName(entry)}
       github={pluginAuthorGithub(entry.author)}
-      official={entry.marketplace === "bb-official"}
+      official={isOfficialMarketplace(entry.marketplace)}
       size="detail"
     />
   );
@@ -127,7 +168,7 @@ export function PluginCardAuthor({ entry }: PluginCardAuthorProps) {
     <PluginAuthorByline
       name={pluginCardAuthorName(entry)}
       github={pluginAuthorGithub(entry.author)}
-      official={entry.marketplace === "bb-official"}
+      official={isOfficialMarketplace(entry.marketplace)}
     >
       <PluginCardAuthorName entry={entry} />
     </PluginAuthorByline>

@@ -16,7 +16,7 @@ Messaging:
                                            Read the message from a file; `-` reads stdin. Use this for
                                            multi-line or Markdown messages: inside double quotes the
                                            shell runs `backticks` and $(...) before bb sees them
-    --mode <mode>                          Message mode: steer (default), queue, or auto
+    --mode <mode>                          Message mode: steer, steer-if-supported, queue, or auto
     --model <model>                        Model override for this turn
     --reasoning-level <level>              Reasoning level override
     --plan                                 Send the message as the provider's /plan action
@@ -26,16 +26,24 @@ Messaging:
     --image <path>                         CLI-local absolute path, file: URL, or uploaded image path
 
   Tell steers by default, delivering the message immediately into the active
-  turn. Use --mode queue for non-urgent follow-ups that can wait until the agent
-  is free; --mode auto steers a live turn and starts a new one on an idle
-  thread. Input sent while a turn is starting stays in the queue with
+  turn. Run from inside another agent thread, tell defaults to
+  steer-if-supported instead: the message joins the active turn without
+  interrupting the agent's running work. Agents that cannot take a message
+  mid-prompt (some ACP agents) get it once their current prompt ends; pass
+  --mode steer when the agent must stop and read it now. bb's own notices,
+  such as a child thread finishing, are delivered the same way. Use --mode
+  queue for non-urgent follow-ups that can wait until the agent is free;
+  --mode auto steers a live turn and starts a new one on an idle thread. Input sent while a turn is starting stays in the queue with
   `waitingOn: turn-starting`; `turn/started` wakes it and steers it into that
   turn. A target that is awaiting user interaction (an open question or
   approval) cannot take a prompt; tell then adds the message to the thread's
   queue and dispatches it once the interaction settles. That outcome is not a
-  failure, so do not resend. `--json` reports `delivery` as `sent` or `queued`,
-  and a queued answer carries the complete row as `queuedMessage`, including
-  its `id`, `waitingOn`, and `sendAt`. A deferred message waits for a thread
+  failure, so do not resend. `--json` reports `delivery` as `sent` or `queued`.
+  A sent answer carries `messageSequence`, the thread event sequence of the
+  delivered message (a timeline whose `maxSeq` reaches it already shows the
+  message), or null when nothing was recorded, such as `/clear`. A queued answer
+  carries the complete row as `queuedMessage`, including its `id`, `waitingOn`,
+  and `sendAt`. A deferred message waits for a thread
   that failed while it was deferred, and delivers when the thread is retried.
 
   --plan sends the same structured /plan command the composer's plan action
@@ -112,7 +120,10 @@ Queued messages:
 
   bb thread queue list [<thread-id>] [--wait-holder plugin:<plugin-id>]
   bb thread queue create <thread-id> <message> [--file <path>] [--image <path>]
-  bb thread queue update <thread-id> <message-id> <message> [--file <path>] [--image <path>]
+  bb thread queue update <thread-id> <message-id> [<message>] [--file <path>] [--image <path>]
+                         [--send-at <when> | --clear-send-at] [--model <model>]
+                         [--reasoning-level <level>] [--permission-mode <mode>]
+                         [--service-tier <tier>]
                                            create and update also take --message-file <path>
   bb thread queue send <thread-id> <message-id> [--mode auto|steer]
   bb thread queue reorder <thread-id> <message-id> [--after <id>] [--before <id>]
@@ -121,6 +132,8 @@ Queued messages:
 
   The `Sender` column identifies agent threads and system notices; user messages
   leave it blank. The SDK and `--json` include `initiator` and `senderThreadId`.
+  Run inside a thread, `tell` and `queue create` record that thread as the
+  sender of a message to another thread; a message to the same thread has none.
   SDK: `threads.queue.list` (all threads) and
   `threads.queuedMessages.list|send|update|delete` (one thread).
 
@@ -129,7 +142,8 @@ Queued messages:
   `queuedWork: none|waiting|failed`. Every one carries a typed reason in its
   `Waiting on` column (`waitingOn.kind` in JSON: `thread-busy`,
   `turn-starting`, `provisioning`, `host-offline`, `interaction`, `time` for
-  `Send at`, or `plugin` with `pluginId` and a reason). `queue list` with no thread id lists every
+  `Send at`, `plugin` with `pluginId` and a reason, or `superseded` for a
+  retry a newer message overtook, which is never sent automatically). `queue list` with no thread id lists every
   queued row in the workspace; `--wait-holder plugin:<plugin-id>` narrows it to
   the rows one plugin is holding.
 
@@ -142,14 +156,34 @@ Queued messages:
   Failed rows show their failure reason instead of their previous wait, followed
   by a recovery command: `bb thread queue send <thread-id> <message-id>`.
   Use it to retry immediately, including after automatic retries are exhausted.
-  Editing the message does not clear its failure or trigger a retry.
+  Editing the message does not clear its failure or trigger a retry; setting a
+  new send time with `--send-at` does, and the row retries at that time.
+
+  `queue update --send-at <when>` moves a row to a new send time, earlier or
+  later, and `--clear-send-at` removes its send time so it goes as soon as
+  nothing else holds it. Either works on any row not already sending, including
+  a retry, and the message text is optional when you pass one. Changing only
+  the time keeps an edit in progress in the app and does not touch the text. When
+  the new time arrives the row is dispatched the same way as any scheduled send:
+  `message.dispatch` hooks still apply, and a busy thread queues it again. The
+  SDK takes `sendAt` (epoch ms, or null to clear) on
+  `threads.queuedMessages.update`, with or without `input`; a time that has
+  passed is rejected.
+
+  `queue update --model`, `--reasoning-level`, `--permission-mode`, and
+  `--service-tier` change what the row will run with; flags you leave out keep
+  the row's current values, the same checks as a send apply (the machine's
+  permission ceiling, the provider's levels), and the message text is optional.
+  A row grouped with other rows is refused when its new options would no longer
+  match theirs; ungroup it first. The SDK takes the same four fields on
+  `threads.queuedMessages.update`.
 
   `queue send` dispatches a row now, bypassing every plugin wait and its own
-  schedule — the invariants (a running turn, an unfinished workspace, an
+  schedule — the invariants (a running turn, an unfinished environment, an
   unanswered interaction) still apply, and a message that hits one simply queues
   again. `--mode steer` uses those same send-now bypasses and re-attempts the row
   as a steer; it does not bypass the invariants, so a provisioning row remains
-  queued until the workspace is ready.
+  queued until the environment is ready.
   `queue delete` discards it instead. Both are always permitted.
 
   --compact-first runs the same /compact turn as `bb thread compact` and queues
@@ -173,10 +207,9 @@ Application links in messages:
   to open it on their viewing device; sending or rendering a message never
   launches an application. Bare custom-scheme text is not auto-linked.
 
-  Enable with `bb settings experiment applicationLinks true` or Settings →
-  Experiments → Application links. BB asks before launching unless the user
+  BB asks before launching unless the user
   chose Always allow for that scheme on this BB site and device. Settings →
-  General → Application link approvals can revoke saved choices. Executable
+  General → Links → App links can revoke saved choices. Executable
   web schemes and reserved editor-action
   schemes remain blocked. Existing editor file links keep their file-opening
   behavior. Desktop and native mobile clients need application-link support

@@ -1,8 +1,8 @@
 import AiBrain01Icon from "@hugeicons/core-free-icons/AiBrain01Icon";
 import AiContentGenerator01Icon from "@hugeicons/core-free-icons/AiContentGenerator01Icon";
 import AlertCircleIcon from "@hugeicons/core-free-icons/AlertCircleIcon";
-import Archive03Icon from "@hugeicons/core-free-icons/Archive03Icon";
 import ArrowReloadHorizontalIcon from "@hugeicons/core-free-icons/ArrowReloadHorizontalIcon";
+import ArrowTurnBackwardIcon from "@hugeicons/core-free-icons/ArrowTurnBackwardIcon";
 import AudioWave01Icon from "@hugeicons/core-free-icons/AudioWave01Icon";
 import BellDotIcon from "@hugeicons/core-free-icons/BellDotIcon";
 import Book02Icon from "@hugeicons/core-free-icons/Book02Icon";
@@ -42,11 +42,13 @@ import SentIcon from "@hugeicons/core-free-icons/SentIcon";
 import SidebarLeftIcon from "@hugeicons/core-free-icons/SidebarLeftIcon";
 import SlidersHorizontalIcon from "@hugeicons/core-free-icons/SlidersHorizontalIcon";
 import SourceCodeIcon from "@hugeicons/core-free-icons/SourceCodeIcon";
+import StarIcon from "@hugeicons/core-free-icons/StarIcon";
 import UserIcon from "@hugeicons/core-free-icons/UserIcon";
 import UserSwitchIcon from "@hugeicons/core-free-icons/UserSwitchIcon";
 import WorkflowCircle03Icon from "@hugeicons/core-free-icons/WorkflowCircle03Icon";
 import ZapIcon from "@hugeicons/core-free-icons/ZapIcon";
 import ZoomInAreaIcon from "@hugeicons/core-free-icons/ZoomInAreaIcon";
+import { ArchiveIcon } from "@bb/shared-ui/archive-icon";
 import type { IconSvgElement } from "@hugeicons/react";
 
 const PLUGIN_ICONS: Readonly<Record<string, IconSvgElement | undefined>> = {
@@ -54,8 +56,9 @@ const PLUGIN_ICONS: Readonly<Record<string, IconSvgElement | undefined>> = {
   AiContentGenerator01: AiContentGenerator01Icon,
   AlertCircle: AlertCircleIcon,
   AppWindow: BrowserIcon,
-  Archive: Archive03Icon,
+  Archive: ArchiveIcon,
   ArrowReloadHorizontal: ArrowReloadHorizontalIcon,
+  ArrowTurnBackward: ArrowTurnBackwardIcon,
   AudioLines: AudioWave01Icon,
   BellDot: BellDotIcon,
   Brain: BrainIcon,
@@ -94,6 +97,7 @@ const PLUGIN_ICONS: Readonly<Record<string, IconSvgElement | undefined>> = {
   Repeat: RepeatIcon,
   SlidersHorizontal: SlidersHorizontalIcon,
   SideChat: SentIcon,
+  Star: StarIcon,
   Terminal: ComputerTerminal01Icon,
   UserRound: UserIcon,
   UserSwitch: UserSwitchIcon,

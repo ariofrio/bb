@@ -65,19 +65,6 @@ export function acpProviderDeclaration(
       : { experimental_resolvesNativeRoots: true }),
     experimental_bridgeOptions: {
       ...(agent.dialect === undefined ? {} : { acpDialect: agent.dialect }),
-      ...(agent.parameterizedModelPicker === true
-        ? { parameterizedModelPicker: true }
-        : {}),
-      ...(agent.primaryModels === undefined
-        ? {}
-        : { primaryModels: [...agent.primaryModels] }),
-      ...(agent.reasoningProbePriorityModelIds === undefined
-        ? {}
-        : {
-            reasoningProbePriorityModelIds: [
-              ...agent.reasoningProbePriorityModelIds,
-            ],
-          }),
       acpLaunchSpec: { ...agent.launch },
     },
     models: { scope: agent.modelCatalogScope ?? "host" },

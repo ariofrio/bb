@@ -36,6 +36,8 @@ const fullModeOptions: ProviderExecutionContext = {
   approvalReviewer: null,
   permissionEscalation: null,
   providerOptions: {},
+  additionalDirectories: [],
+  additionalWorkspaceWriteRoots: [],
 };
 
 describe("handshake version gate", () => {
@@ -147,11 +149,19 @@ describe("handshake gating", () => {
   it("routes declared sessionless maintenance methods with provider context", () => {
     const adapter = makeAdapter();
     expect(
-      adapter.buildCommandPlan({ type: "provider/health", cwd: "/workspace" }),
+      adapter.buildCommandPlan({
+        type: "provider/health",
+        cwd: "/workspace",
+        envVars: { CONTRIBUTED: "1" },
+      }),
     ).toEqual({
       kind: "request",
       method: "provider/health",
-      params: { providerId: "fake-bridge", cwd: "/workspace" },
+      params: {
+        providerId: "fake-bridge",
+        cwd: "/workspace",
+        envVars: { CONTRIBUTED: "1" },
+      },
     });
     expect(adapter.buildCommandPlan({ type: "provider/usage" })).toEqual({
       kind: "request",
@@ -164,6 +174,7 @@ describe("handshake gating", () => {
         checkUpdates: false,
         cwd: "/workspace",
         requirement: "thread_rewind",
+        envVars: {},
       }),
     ).toEqual({
       kind: "request",
@@ -173,17 +184,19 @@ describe("handshake gating", () => {
         cwd: "/workspace",
         requirement: "thread_rewind",
         checkUpdates: false,
+        envVars: {},
       },
     });
     expect(
       adapter.buildCommandPlan({
         type: "provider/installation/run",
         action: "update",
+        envVars: {},
       }),
     ).toEqual({
       kind: "request",
       method: "provider/installation/run",
-      params: { providerId: "fake-bridge", action: "update" },
+      params: { providerId: "fake-bridge", action: "update", envVars: {} },
     });
   });
 });
@@ -219,45 +232,6 @@ describe("fork narrowing", () => {
       kind: "request",
       method: "thread/fork",
     });
-  });
-
-  it("allows a checkpoint fork on a checkpoint bridge", () => {
-    const adapter = makeAdapter();
-    completeHandshake(adapter, { fork: "checkpoint" });
-    expect(
-      adapter.buildCommandPlan({
-        ...forkCommand,
-        sourceProviderCheckpointId: "ckpt_1",
-      }),
-    ).toMatchObject({
-      kind: "request",
-      method: "thread/fork",
-      params: { sourceProviderCheckpointId: "ckpt_1" },
-    });
-  });
-});
-
-describe("thread/stop intent", () => {
-  it("derives interrupt for an active turn and release for an idle stop", () => {
-    const adapter = makeAdapter();
-    expect(
-      adapter.buildCommandPlan({
-        type: "thread/stop",
-        threadId: "thr_1",
-        providerThreadId: "p_1",
-        activeTurnId: "turn_9",
-      }),
-    ).toMatchObject({
-      params: { intent: "interrupt", activeTurnId: "turn_9" },
-    });
-    expect(
-      adapter.buildCommandPlan({
-        type: "thread/stop",
-        threadId: "thr_1",
-        providerThreadId: "p_1",
-        activeTurnId: null,
-      }),
-    ).toMatchObject({ params: { intent: "release", activeTurnId: null } });
   });
 });
 
@@ -297,16 +271,93 @@ describe("options mapping", () => {
   });
 });
 
+describe("contributed MCP servers", () => {
+  const mcpServers = [
+    {
+      type: "http" as const,
+      name: "bb",
+      url: "http://127.0.0.1:4100/api/v1/plugins/gateway/http/mcp",
+      headers: { "x-gateway-token": "token-1" },
+    },
+  ];
+  const construction = {
+    threadId: "t1",
+    cwd: "/workspace",
+    options: fullModeOptions,
+    instructionMode: "append" as const,
+  };
+
+  it("reach thread/start, thread/resume and thread/fork only when the handshake declares mcpServers.http", () => {
+    const commands = [
+      { type: "thread/start" as const, ...construction, mcpServers },
+      {
+        type: "thread/resume" as const,
+        ...construction,
+        providerThreadId: "p1",
+        providerThreadPrompted: true,
+        mcpServers,
+      },
+      {
+        type: "thread/fork" as const,
+        ...construction,
+        sourceProviderThreadId: "p1",
+        mcpServers,
+      },
+    ];
+    const params = (adapter: ReturnType<typeof makeAdapter>) =>
+      commands.map((command) => {
+        const plan = adapter.buildCommandPlan(command);
+        return plan.kind === "request" ? plan.params : null;
+      });
+
+    const silent = makeAdapter();
+    completeHandshake(silent, { fork: "checkpoint" });
+    expect(silent.acceptsHttpMcpServers).toBe(false);
+    for (const sent of params(silent)) {
+      expect(sent).not.toHaveProperty("mcpServers");
+    }
+
+    const accepting = makeAdapter();
+    completeHandshake(accepting, {
+      fork: "checkpoint",
+      mcpServers: { http: true },
+    });
+    expect(accepting.acceptsHttpMcpServers).toBe(true);
+    for (const sent of params(accepting)) {
+      expect(sent).toMatchObject({ mcpServers });
+    }
+  });
+
+  it("leave session construction untouched when there are none", () => {
+    const adapter = makeAdapter();
+    completeHandshake(adapter, { mcpServers: { http: true } });
+    for (const servers of [undefined, []]) {
+      const plan = adapter.buildCommandPlan({
+        type: "thread/start",
+        ...construction,
+        ...(servers === undefined ? {} : { mcpServers: servers }),
+      });
+      expect(plan.kind === "request" ? plan.params : null).not.toHaveProperty(
+        "mcpServers",
+      );
+    }
+  });
+});
+
 describe("commands/list", () => {
   it("is a noop until the handshake declares commands.list", () => {
     const adapter = makeAdapter();
-    const command = { type: "commands/list" as const, cwd: "/workspace" };
+    const command = {
+      type: "commands/list" as const,
+      cwd: "/workspace",
+      envVars: { CONTRIBUTED: "1" },
+    };
     expect(adapter.buildCommandPlan(command)).toMatchObject({ kind: "noop" });
     completeHandshake(adapter, { commands: { list: true } });
     expect(adapter.buildCommandPlan(command)).toMatchObject({
       kind: "request",
       method: "commands/list",
-      params: { cwd: "/workspace" },
+      params: { cwd: "/workspace", envVars: { CONTRIBUTED: "1" } },
     });
   });
 });
@@ -325,35 +376,6 @@ describe("skills/configure", () => {
     expect(adapter.buildCommandPlan(command)).toMatchObject({
       kind: "request",
       method: "skills/configure",
-    });
-  });
-
-  it("forwards the generic skill root unchanged", () => {
-    const adapter = makeAdapter();
-    completeHandshake(adapter, { skills: { configure: true } });
-    const plan = adapter.buildCommandPlan({
-      type: "skills/configure",
-      skillRoots: [
-        {
-          id: "global-skills:abc",
-          path: "/staged/skills",
-          skills: [{ name: "deploy", description: "Ship the app." }],
-        },
-      ],
-    });
-
-    expect(plan).toEqual({
-      kind: "request",
-      method: "skills/configure",
-      params: {
-        roots: [
-          {
-            id: "global-skills:abc",
-            path: "/staged/skills",
-            skills: [{ name: "deploy", description: "Ship the app." }],
-          },
-        ],
-      },
     });
   });
 });
@@ -505,37 +527,6 @@ describe("inbound request decoding", () => {
       }),
     ).toBeNull();
   });
-
-  it("decodes canonical interaction requests with the domain payload", () => {
-    const adapter = makeAdapter();
-    const decoded = adapter.decodeInteractiveRequest?.({
-      id: 9,
-      method: "interaction/request",
-      params: {
-        providerThreadId: "p_1",
-        turnId: "bturn_1",
-        payload: {
-          kind: "approval",
-          subject: {
-            kind: "command",
-            itemId: "item_1",
-            command: "rm -rf ./scratch",
-            cwd: null,
-            actions: [],
-            sessionGrant: null,
-          },
-          reason: null,
-          availableDecisions: ["allow_once", "deny"],
-        },
-      },
-    });
-    expect(decoded).toMatchObject({
-      requestId: 9,
-      providerThreadId: "p_1",
-      turnId: "bturn_1",
-      payload: { kind: "approval" },
-    });
-  });
 });
 
 function feedDeltas(
@@ -564,6 +555,7 @@ describe("provider-native id translation", () => {
 
     const steer = adapter.buildCommandPlan({
       type: "turn/steer",
+      interrupt: true,
       threadId: "t_1",
       providerThreadId: "p_1",
       expectedTurnId: bbTurnId,
@@ -587,6 +579,7 @@ describe("provider-native id translation", () => {
 
     const passthrough = adapter.buildCommandPlan({
       type: "turn/steer",
+      interrupt: true,
       threadId: "t_1",
       providerThreadId: "p_1",
       expectedTurnId: "unmapped-turn",

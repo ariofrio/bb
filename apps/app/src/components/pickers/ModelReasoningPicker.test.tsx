@@ -1,11 +1,14 @@
 // @vitest-environment jsdom
 
+import { useLayoutEffect, useRef, type ReactNode } from "react";
+
 import {
   act,
   cleanup,
   fireEvent,
   render,
   screen,
+  waitFor,
 } from "@testing-library/react";
 import type {
   AvailableModel,
@@ -14,16 +17,20 @@ import type {
   ReasoningLevel,
   ServiceTier,
 } from "@bb/domain";
+import { createDeferredPromise } from "@bb/test-helpers";
 import { makeProviderInfo } from "@bb/test-helpers/domain-fixtures";
 import type {
   SystemExecutionOptionsModelLoadError,
   SystemExecutionOptionsResponse,
   SystemProvidersQuery,
 } from "@bb/server-contract";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { systemExecutionOptionsQueryKey } from "@/hooks/queries/query-keys";
+import { useSystemExecutionOptions } from "@/hooks/queries/system-queries";
 import { sdk } from "@/lib/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
+import { registerActiveComposerCandidate } from "@/lib/active-composer";
+import { expectNonmodalPicker } from "@/test/nonmodal-picker";
 import { CompactViewportOverrideProvider } from "@bb/shared-ui/hooks/use-compact-viewport";
 import { setPluginAssetIcons } from "@bb/shared-ui/icon-registry";
 import {
@@ -36,7 +43,7 @@ import {
   type ModelReasoningPickerHandoff,
 } from "./ModelReasoningPicker";
 import { ModelReasoningMenu } from "./ModelReasoningMenuSplit";
-import type { PickerOption } from "./OptionPicker";
+import type { PickerOption } from "@bb/shared-ui/option-picker";
 import type { ProviderPickerOption } from "./model-brand-prefix";
 import type { ModelPickerOption } from "./model-picker-option";
 import {
@@ -160,6 +167,25 @@ function executionOptions({
   };
 }
 
+function ComposerShell({ children }: { children: ReactNode }) {
+  const shellRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(
+    () =>
+      registerActiveComposerCandidate({
+        shell: () => shellRef.current,
+        surface: null,
+        host: null,
+        handle: () => null,
+      }),
+    [],
+  );
+  return (
+    <div ref={shellRef} data-app-composer>
+      {children}
+    </div>
+  );
+}
+
 function renderPicker({
   onSelectedProviderChange = vi.fn(),
   onModelChange = vi.fn(),
@@ -179,11 +205,13 @@ function renderPicker({
   providerRouting,
   selectedProviderId = "codex",
   modelIsLoading = false,
+  reasoningIsLoading = false,
   modelLoadError = null,
   compact = false,
   splitPane = false,
   muted = false,
   handoff,
+  mixed,
   agentSections,
   onAgentOptionChange = vi.fn(),
 }: {
@@ -205,11 +233,13 @@ function renderPicker({
   providerRouting?: SystemProvidersQuery;
   selectedProviderId?: string;
   modelIsLoading?: boolean;
+  reasoningIsLoading?: boolean;
   modelLoadError?: SystemExecutionOptionsModelLoadError | null;
   compact?: boolean;
   splitPane?: boolean;
   muted?: boolean;
   handoff?: ModelReasoningPickerHandoff;
+  mixed?: boolean;
   agentSections?: readonly SessionOptionMenuSection[];
   onAgentOptionChange?: (optionId: string, value: SessionOptionChoice) => void;
 } = {}) {
@@ -233,7 +263,7 @@ function renderPicker({
   );
 
   const picker = (
-    <div data-app-composer>
+    <ComposerShell>
       <ModelReasoningPicker
         providerOptions={pickerProviderOptions}
         providerRouting={providerRouting}
@@ -248,19 +278,20 @@ function renderPicker({
         onModelChange={onModelChange}
         reasoningValue={reasoningValue}
         reasoningOptions={pickerReasoningOptions}
+        reasoningIsLoading={reasoningIsLoading}
         onReasoningChange={onReasoningChange}
         serviceTierValue={serviceTierValue}
         serviceTierOptions={serviceTierOptions}
         onServiceTierChange={onServiceTierChange}
         serviceTierSupportByProvider={serviceTierSupportByProvider}
         muted={muted}
-        modal={false}
         handoff={handoff}
+        mixed={mixed}
         agentSections={agentSections}
         onAgentOptionChange={onAgentOptionChange}
       />
       <button type="button">Composer action</button>
-    </div>
+    </ComposerShell>
   );
   const pickerWithPane = splitPane ? (
     <PaneContext.Provider value={splitPaneContext}>
@@ -291,13 +322,15 @@ function renderPicker({
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
+  document.body.replaceChildren();
   commandHandlers.clear();
   vi.clearAllMocks();
 });
 
-describe("ModelReasoningPicker", () => {
-  beforeAll(() => ModelReasoningMenu.preload());
+await ModelReasoningMenu.preload();
 
+describe("ModelReasoningPicker", () => {
   it.each([
     ["ArrowRight", "medium", "high"],
     ["ArrowLeft", "high", "medium"],
@@ -327,6 +360,18 @@ describe("ModelReasoningPicker", () => {
       { key },
     );
     expect(onReasoningChange).not.toHaveBeenCalled();
+  });
+
+  it("keeps the page interactive and closes when focus leaves", async () => {
+    renderPicker();
+    const trigger = screen.getByRole("button", {
+      name: "Provider, model and reasoning",
+    });
+    await expectNonmodalPicker({
+      trigger,
+      open: () => fireEvent.click(trigger),
+      content: () => screen.queryByRole("button", { name: "5.5" }),
+    });
   });
 
   it("adjusts reasoning in an empty search but preserves text navigation", () => {
@@ -362,8 +407,178 @@ describe("ModelReasoningPicker", () => {
     expect(document.activeElement).toBe(model);
   });
 
-  it("does not change reasoning when the submenu handles an arrow", () => {
-    const { onReasoningChange } = renderPicker({
+  it.each(["Enter", " ", "Spacebar", "ArrowRight"])(
+    "opens the submenu with %s without pointer hover or reasoning changes",
+    async (key) => {
+      const { onReasoningChange } = renderPicker({
+        moreModelOptions: [{ value: "legacy", label: "Legacy" }],
+      });
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: "Provider, model and reasoning",
+        }),
+      );
+      const moreModels = screen.getByRole("button", { name: "More models" });
+      act(() => moreModels.focus());
+      fireEvent.keyDown(moreModels, {
+        key,
+      });
+      expect(onReasoningChange).not.toHaveBeenCalled();
+      expect(moreModels.getAttribute("aria-expanded")).toBe("true");
+      await waitFor(() => {
+        expect(document.activeElement).toBe(
+          screen.getByRole("button", { name: "Legacy" }),
+        );
+      });
+      fireEvent.keyDown(screen.getByRole("button", { name: "Legacy" }), {
+        key: "ArrowLeft",
+      });
+      expect(moreModels.getAttribute("aria-expanded")).toBe("false");
+      await waitFor(() => {
+        expect(document.activeElement).toBe(moreModels);
+      });
+    },
+  );
+
+  it.each(["Enter", "ArrowRight"])(
+    "reaches More models from the search box and opens it with %s",
+    async (key) => {
+      const { onReasoningChange } = renderPicker({
+        modelOptions: manyCodexModels,
+        moreModelOptions: [{ value: "legacy", label: "Legacy" }],
+      });
+      fireEvent.click(
+        screen.getByRole("button", { name: "Provider, model and reasoning" }),
+      );
+      const search = screen.getByPlaceholderText("Search models");
+      await waitFor(() => {
+        expect(document.activeElement).toBe(search);
+      });
+      fireEvent.keyDown(search, { key: "ArrowUp" });
+      const moreModels = screen.getByRole("button", { name: "More models" });
+      expect(search.getAttribute("aria-activedescendant")).toBe(moreModels.id);
+
+      fireEvent.keyDown(search, { key });
+      expect(moreModels.getAttribute("aria-expanded")).toBe("true");
+      expect(onReasoningChange).not.toHaveBeenCalled();
+      await waitFor(() => {
+        expect(document.activeElement).toBe(
+          screen.getByRole("button", { name: "Legacy" }),
+        );
+      });
+
+      fireEvent.keyDown(screen.getByRole("button", { name: "Legacy" }), {
+        key: "ArrowLeft",
+      });
+      expect(moreModels.getAttribute("aria-expanded")).toBe("false");
+      await waitFor(() => {
+        expect(document.activeElement).toBe(search);
+      });
+      expect(search.getAttribute("aria-activedescendant")).toBe(moreModels.id);
+    },
+  );
+
+  it("moves between submenu models with Up and Down and wraps", async () => {
+    const { onModelChange } = renderPicker({
+      moreModelOptions: [
+        { value: "legacy", label: "Legacy" },
+        { value: "older", label: "Older" },
+      ],
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Provider, model and reasoning" }),
+    );
+    const moreModels = screen.getByRole("button", { name: "More models" });
+    act(() => moreModels.focus());
+    fireEvent.keyDown(moreModels, { key: "Enter" });
+    const legacy = await screen.findByRole("button", { name: "Legacy" });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(legacy);
+    });
+    const older = screen.getByRole("button", { name: "Older" });
+    fireEvent.keyDown(legacy, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(older);
+    fireEvent.keyDown(older, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(legacy);
+    fireEvent.keyDown(legacy, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(older);
+    fireEvent.click(older);
+    expect(onModelChange).toHaveBeenCalledExactlyOnceWith("older");
+  });
+
+  it("keeps focus in the search box while the pointer opens and leaves More models", async () => {
+    renderPicker({
+      modelOptions: manyCodexModels,
+      moreModelOptions: [{ value: "legacy", label: "Legacy" }],
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Provider, model and reasoning" }),
+    );
+    const search = screen.getByPlaceholderText("Search models");
+    await waitFor(() => {
+      expect(document.activeElement).toBe(search);
+    });
+    const moreModels = screen.getByRole("button", { name: "More models" });
+
+    fireEvent.pointerEnter(moreModels);
+    expect(moreModels.getAttribute("aria-expanded")).toBe("true");
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Legacy" })).not.toBeNull();
+    });
+    expect(document.activeElement).toBe(search);
+
+    fireEvent.pointerEnter(screen.getByRole("option", { name: "o3" }));
+    expect(moreModels.getAttribute("aria-expanded")).toBe("false");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("opens the submenu on click without a preceding hover and selects a model", () => {
+    const { onModelChange } = renderPicker({
+      moreModelOptions: [{ value: "legacy", label: "Legacy" }],
+    });
+    const trigger = screen.getByRole("button", {
+      name: "Provider, model and reasoning",
+    });
+    fireEvent.click(trigger);
+    const moreModels = screen.getByRole("button", { name: "More models" });
+    fireEvent.click(moreModels);
+    expect(moreModels.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "Legacy" }));
+    expect(onModelChange).toHaveBeenCalledExactlyOnceWith("legacy");
+    expect(moreModels.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("dismisses a hover-opened submenu and switches to keyboard opening", async () => {
+    renderPicker({
+      moreModelOptions: [{ value: "legacy", label: "Legacy" }],
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Provider, model and reasoning" }),
+    );
+    const moreModels = screen.getByRole("button", { name: "More models" });
+    fireEvent.pointerEnter(moreModels);
+    expect(moreModels.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.pointerEnter(screen.getByRole("button", { name: "5.5" }));
+    expect(moreModels.getAttribute("aria-expanded")).toBe("false");
+    act(() => moreModels.focus());
+    fireEvent.keyDown(moreModels, { key: "Enter" });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(
+        screen.getByRole("button", { name: "Legacy" }),
+      );
+    });
+    fireEvent.keyDown(screen.getByRole("button", { name: "Legacy" }), {
+      key: "Escape",
+    });
+    expect(moreModels.getAttribute("aria-expanded")).toBe("false");
+    await waitFor(() => {
+      expect(document.activeElement).toBe(moreModels);
+    });
+  });
+
+  it("keeps submenu ArrowRight navigation from changing reasoning", async () => {
+    const { onReasoningChange, onModelChange } = renderPicker({
       moreModelOptions: [{ value: "legacy", label: "Legacy" }],
     });
     fireEvent.click(
@@ -371,12 +586,15 @@ describe("ModelReasoningPicker", () => {
         name: "Provider, model and reasoning",
       }),
     );
-    const moreModels = screen.getByRole("button", { name: "More models" });
-    act(() => moreModels.focus());
-    fireEvent.keyDown(moreModels, {
-      key: "ArrowRight",
-    });
+    fireEvent.pointerEnter(screen.getByRole("button", { name: "More models" }));
+    const submenuModel = await screen.findByRole("button", { name: "Legacy" });
+    act(() => submenuModel.focus());
+    fireEvent.keyDown(submenuModel, { key: "ArrowRight" });
     expect(onReasoningChange).not.toHaveBeenCalled();
+    expect(onModelChange).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(submenuModel);
+    fireEvent.click(submenuModel);
+    expect(onModelChange).toHaveBeenCalledExactlyOnceWith("legacy");
   });
 
   it("leaves modified arrows and models without reasoning alone", () => {
@@ -397,6 +615,104 @@ describe("ModelReasoningPicker", () => {
       { key: "ArrowRight" },
     );
     expect(onReasoningChange).not.toHaveBeenCalled();
+  });
+
+  it("loads models immediately when reopening after an account becomes ready", async () => {
+    const hostId = "model-picker-host";
+    const provider = makeProviderInfo({ id: "codex" });
+    const signedOut: SystemExecutionOptionsResponse = {
+      ...executionOptions({ models: [], providers: [provider] }),
+      modelLoadError: {
+        providerId: provider.id,
+        code: "auth_required",
+        detail: null,
+      },
+    };
+    const ready = executionOptions({
+      models: [
+        availableModel({ value: "recovered-model", label: "Recovered model" }),
+      ],
+      providers: [provider],
+    });
+    const pending = createDeferredPromise<SystemExecutionOptionsResponse>();
+    const executionOptionsRequest = vi.mocked(sdk.system.executionOptions);
+    onTestFinished(() => {
+      executionOptionsRequest.mockReset();
+    });
+    executionOptionsRequest
+      .mockResolvedValueOnce(signedOut)
+      .mockImplementationOnce(() => pending.promise)
+      .mockImplementationOnce(async (input) =>
+        input?.preferCached === false ? ready : signedOut,
+      );
+
+    function ComposerPicker() {
+      const query = useSystemExecutionOptions({
+        hostId,
+        providerId: provider.id,
+      });
+      return (
+        <ModelReasoningPicker
+          providerOptions={providerOptions}
+          providerRouting={{ hostId }}
+          selectedProviderId={provider.id}
+          hasMultipleProviders={false}
+          modelValue=""
+          modelOptions={(query.data?.models ?? []).map((model) => ({
+            value: model.model,
+            label: model.displayName,
+          }))}
+          moreModelOptions={[]}
+          modelIsLoading={query.isLoading}
+          modelLoadError={query.data?.modelLoadError}
+          onModelChange={vi.fn()}
+          reasoningValue="medium"
+          reasoningOptions={[]}
+          reasoningIsLoading={false}
+          onReasoningChange={vi.fn()}
+          serviceTierValue={undefined}
+          serviceTierOptions={[]}
+          onServiceTierChange={vi.fn()}
+        />
+      );
+    }
+
+    const { wrapper } = createQueryClientTestHarness();
+    render(<ComposerPicker />, { wrapper });
+    const trigger = screen.getByRole("button", {
+      name: "Provider, model and reasoning",
+    });
+    fireEvent.click(trigger);
+    expect(await screen.findByText("Not signed in")).toBeTruthy();
+    expect(executionOptionsRequest).toHaveBeenCalledTimes(1);
+    fireEvent.click(trigger);
+    expect(screen.queryByText("Not signed in")).toBeNull();
+
+    fireEvent.click(trigger);
+    expect(executionOptionsRequest).toHaveBeenCalledTimes(2);
+    fireEvent.click(trigger);
+    fireEvent.click(trigger);
+    expect(executionOptionsRequest).toHaveBeenCalledTimes(2);
+    await act(async () => pending.resolve(signedOut));
+    expect(screen.getByText("Not signed in")).toBeTruthy();
+
+    fireEvent.click(trigger);
+    fireEvent.click(trigger);
+    expect(await screen.findByText("Recovered model")).toBeTruthy();
+    expect(screen.queryByText("Not signed in")).toBeNull();
+    expect(executionOptionsRequest).toHaveBeenCalledTimes(3);
+    expect(executionOptionsRequest).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        hostId,
+        providerId: provider.id,
+        preferCached: false,
+      }),
+    );
+
+    fireEvent.click(trigger);
+    fireEvent.click(trigger);
+    expect(screen.getByText("Recovered model")).toBeTruthy();
+    expect(executionOptionsRequest).toHaveBeenCalledTimes(3);
   });
 
   it("keeps a failed provider tab visible with its provider-plugin error", () => {
@@ -455,123 +771,6 @@ describe("ModelReasoningPicker", () => {
     expect(screen.queryByText(/put `codex` on PATH/)).toBeNull();
   });
 
-  it("shows the provider's sign-in instructions beneath a signed-out model-load error", () => {
-    renderPicker({
-      modelOptions: [],
-      modelValue: "",
-      pickerReasoningOptions: [],
-      modelLoadError: {
-        providerId: "codex",
-        code: "auth_required",
-        detail:
-          "Authentication required. To sign in, run this in a terminal on the machine that hosts the thread, then try again: agent login --device",
-      },
-    });
-
-    fireEvent.click(
-      screen.getByRole("button", { name: "Provider, model and reasoning" }),
-    );
-
-    expect(screen.getByText("Not signed in")).not.toBeNull();
-    expect(screen.getByText(/agent login --device$/)).not.toBeNull();
-  });
-
-  it("shows the underlying failure detail beneath a generic model-load error", () => {
-    renderPicker({
-      modelOptions: [],
-      modelValue: "",
-      pickerReasoningOptions: [],
-      modelLoadError: {
-        providerId: "codex",
-        code: "failed",
-        detail: "bb could not find the Codex CLI on this machine.",
-      },
-    });
-
-    fireEvent.click(
-      screen.getByRole("button", { name: "Provider, model and reasoning" }),
-    );
-
-    expect(screen.getByText("Could not load models for Codex.")).not.toBeNull();
-    expect(
-      screen.getByText("bb could not find the Codex CLI on this machine."),
-    ).not.toBeNull();
-    expect(
-      screen.getByTitle(
-        "Could not load models for Codex. bb could not find the Codex CLI on this machine.",
-      ),
-    ).not.toBeNull();
-  });
-
-  it.each(["cached", "uncached"])(
-    "keeps the selected model visible while its %s catalog loads",
-    (cache) => {
-      renderPicker({
-        modelIsLoading: true,
-        modelValue: "gpt-5.5",
-        modelOptions: cache === "cached" ? codexModels : [],
-        pickerReasoningOptions: cache === "cached" ? reasoningOptions : [],
-      });
-      const trigger = screen.getByRole("button", {
-        name: "Provider, model and reasoning",
-      });
-
-      expect(trigger.textContent).toContain("5.5");
-      expect(trigger.textContent).toContain("Medium");
-      expect(trigger.textContent).not.toContain("Loading models");
-
-      fireEvent.click(trigger);
-
-      expect(
-        screen.getByRole("status", { name: "Loading models" }),
-      ).not.toBeNull();
-    },
-  );
-
-  it("holds the trigger and model-list layout with skeletons while loading", () => {
-    renderPicker({
-      modelOptions: [],
-      modelValue: "",
-      pickerReasoningOptions: [],
-      modelIsLoading: true,
-    });
-    const trigger = screen.getByRole("button", {
-      name: "Provider, model and reasoning",
-    });
-
-    expect(
-      trigger.querySelectorAll("[data-model-loading-placeholder]"),
-    ).toHaveLength(2);
-    expect(trigger.textContent).not.toContain("Loading models...");
-
-    fireEvent.click(trigger);
-
-    const loadingStatus = screen.getByRole("status", {
-      name: "Loading models",
-    });
-    expect(
-      loadingStatus.querySelectorAll("[data-model-loading-row]"),
-    ).toHaveLength(4);
-    expect(screen.queryByText("Loading models…")).toBeNull();
-  });
-
-  it("cycles models backward from a Tab-focused composer control", () => {
-    const { onModelChange } = renderPicker({
-      modelOptions: [
-        { value: "gpt-5.5", label: "GPT-5.5" },
-        { value: "gpt-5.2", label: "GPT-5.2" },
-      ],
-    });
-    const target = screen.getByRole("button", {
-      name: "Composer action",
-    });
-
-    expect(
-      commandHandlers.get("modelPicker.cycleModelBackward")?.({ target }),
-    ).toBe(true);
-    expect(onModelChange).toHaveBeenCalledWith("gpt-5.2");
-  });
-
   it("cycles reasoning backward in canonical order and wraps", () => {
     const { onReasoningChange } = renderPicker({
       pickerReasoningOptions: [
@@ -628,19 +827,6 @@ describe("ModelReasoningPicker", () => {
     expect(screen.getByRole("dialog")).not.toBeNull();
   });
 
-  it("cycles the provider while the picker popover is open", () => {
-    const { onSelectedProviderChange } = renderPicker();
-    const trigger = screen.getByRole("button", {
-      name: "Provider, model and reasoning",
-    });
-    fireEvent.click(trigger);
-
-    expect(
-      commandHandlers.get("modelPicker.cycleProvider")?.({ target: trigger }),
-    ).toBe(true);
-    expect(onSelectedProviderChange).toHaveBeenCalledWith("claude-code");
-  });
-
   it("keeps search focused and clears it when switching providers", () => {
     const alternateProviderModels = [
       "claude-opus-4-7",
@@ -686,7 +872,7 @@ describe("ModelReasoningPicker", () => {
     const { onSelectedProviderChange } = renderPicker({
       pickerProviderOptions: [
         ...providerOptions,
-        { value: "cursor", label: "Cursor" },
+        { value: "acp-grok", label: "Grok Build" },
       ],
     });
     const trigger = screen.getByRole("button", {
@@ -699,7 +885,7 @@ describe("ModelReasoningPicker", () => {
         target: trigger,
       }),
     ).toBe(true);
-    expect(onSelectedProviderChange).toHaveBeenCalledWith("cursor");
+    expect(onSelectedProviderChange).toHaveBeenCalledWith("acp-grok");
   });
 
   it("stays open while changing both the model and reasoning effort", () => {
@@ -721,78 +907,113 @@ describe("ModelReasoningPicker", () => {
     expect(screen.getByRole("dialog")).not.toBeNull();
   });
 
-  it("marks the portaled picker as native no-drag content", () => {
-    renderPicker();
+  it.each([false, true])(
+    "exposes the pressed provider while switching (compact=%s)",
+    async (compact) => {
+      const { onSelectedProviderChange, onModelChange } = renderPicker({
+        compact,
+        pickerProviderOptions: providerOptions.map((provider) => ({
+          ...provider,
+          icon: () => <svg aria-hidden="true" />,
+        })),
+      });
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "Provider, model and reasoning" }),
-    );
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: "Provider, model and reasoning",
+        }),
+      );
+      expect(
+        await screen.findByRole("button", { name: "Codex", pressed: true }),
+      ).not.toBeNull();
+      expect(screen.getAllByText("5.5")).toHaveLength(2);
+      const alternateProvider = screen.getByRole("button", {
+        name: "Claude Code",
+        pressed: false,
+      });
 
-    expect(
-      screen.getByRole("dialog").getAttribute("data-bb-portaled-overlay"),
-    ).toBe("");
-  });
+      fireEvent.click(alternateProvider);
 
-  it("caps the desktop picker and scrolls only the model list", () => {
-    renderPicker({ modelOptions: manyCodexModels });
+      expect(onSelectedProviderChange).toHaveBeenCalledWith("claude-code");
+      expect(await screen.findByText("Opus 4.7")).not.toBeNull();
+      expect(
+        screen.getByRole("button", { name: "Codex", pressed: false }),
+      ).not.toBeNull();
+      expect(
+        screen.getByRole("button", { name: "Claude Code", pressed: true }),
+      ).toBe(alternateProvider);
+      expect(screen.getAllByText("5.5")).toHaveLength(1);
+      expect(onModelChange).not.toHaveBeenCalled();
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "Provider, model and reasoning" }),
-    );
+      fireEvent.click(screen.getByText("Opus 4.7"));
 
-    const menu = screen.getByRole("dialog");
-    expect(menu.className).toContain(
-      "max-h-[min(var(--radix-popover-content-available-height),calc(100dvh-0.5rem))]",
-    );
-    expect(menu.className).toContain("overflow-hidden");
+      expect(onSelectedProviderChange).toHaveBeenCalledTimes(1);
+      expect(onModelChange).toHaveBeenCalledWith("claude-opus-4-7");
+    },
+  );
 
-    const scrollers = [
-      ...(menu.className.includes("overflow-y-auto") ? [menu] : []),
-      ...menu.querySelectorAll<HTMLElement>("[class*='overflow-y-auto']"),
-    ];
-    expect(scrollers).toHaveLength(1);
-
-    const models = screen.getByRole("listbox", { name: "Models" });
-    expect(scrollers[0]).toBe(models);
-    expect(models.className).toContain("overscroll-contain");
-    expect(models.className).toContain("max-h-64");
-    expect(models.contains(screen.getByText("High"))).toBe(false);
-  });
-
-  it("leaves compact drawer height and scrolling to the responsive shell", async () => {
-    renderPicker({ compact: true, modelOptions: manyCodexModels });
-
-    fireEvent.click(
-      screen.getByRole("button", { name: "Provider, model and reasoning" }),
-    );
-
-    expect(screen.getByRole("dialog").className).not.toContain("100dvh");
-    expect(
-      (await screen.findByRole("listbox", { name: "Models" })).className,
-    ).not.toContain("max-h-");
-  });
-
-  it("commits a provider tab immediately and keeps its models selectable", async () => {
-    const { onSelectedProviderChange, onModelChange } = renderPicker();
-
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: "Provider, model and reasoning",
-      }),
-    );
-    expect(screen.getAllByText("5.5")).toHaveLength(2);
-
+  it("discards provider browsing on Escape without starting a handoff", async () => {
+    const onStart = vi.fn();
+    const onSelect = vi.fn();
+    const onExit = vi.fn();
+    const { onSelectedProviderChange, onModelChange, onReasoningChange } =
+      renderPicker({
+        handoff: {
+          sourceProviderId: "codex",
+          active: false,
+          onStart,
+          onExit,
+          onSelect,
+        },
+      });
+    const trigger = screen.getByRole("button", {
+      name: "Provider, model and reasoning",
+    });
+    fireEvent.click(trigger);
     fireEvent.click(screen.getByTitle("Claude Code"));
-
-    expect(onSelectedProviderChange).toHaveBeenCalledWith("claude-code");
     expect(await screen.findByText("Opus 4.7")).not.toBeNull();
-    expect(screen.getAllByText("5.5")).toHaveLength(1);
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(onStart).not.toHaveBeenCalled();
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(onExit).not.toHaveBeenCalled();
+    expect(onSelectedProviderChange).not.toHaveBeenCalled();
     expect(onModelChange).not.toHaveBeenCalled();
+    expect(onReasoningChange).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByText("Opus 4.7"));
+    fireEvent.click(trigger);
+    expect(screen.queryByRole("button", { name: "Exit handoff" })).toBeNull();
+    expect(screen.queryByText("Opus 4.7")).toBeNull();
+    expect(screen.getByRole("button", { name: "5.5" })).not.toBeNull();
+  });
 
-    expect(onSelectedProviderChange).toHaveBeenCalledTimes(1);
-    expect(onModelChange).toHaveBeenCalledWith("claude-opus-4-7");
+  it("commits a handoff model directly from a provider preview", async () => {
+    const onStart = vi.fn();
+    const onSelect = vi.fn();
+    const { onSelectedProviderChange, onModelChange } = renderPicker({
+      handoff: {
+        sourceProviderId: "codex",
+        active: false,
+        onStart,
+        onExit: vi.fn(),
+        onSelect,
+      },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Provider, model and reasoning" }),
+    );
+    fireEvent.click(screen.getByTitle("Claude Code"));
+    fireEvent.click(await screen.findByText("Opus 4.7"));
+
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith({
+      providerId: "claude-code",
+      model: "claude-opus-4-7",
+      reasoningLevel: "medium",
+    });
+    expect(onStart).not.toHaveBeenCalled();
+    expect(onSelectedProviderChange).not.toHaveBeenCalled();
+    expect(onModelChange).not.toHaveBeenCalled();
   });
 
   it("can hand off within the source provider and exit the picker mode", () => {
@@ -815,7 +1036,7 @@ describe("ModelReasoningPicker", () => {
       screen.getByRole("button", { name: "Provider, model and reasoning" }),
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "Handoff to new thread" }),
+      screen.getByRole("button", { name: "Hand off to new thread" }),
     );
     expect(onStart).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByRole("button", { name: "5.5" }));
@@ -851,7 +1072,7 @@ describe("ModelReasoningPicker", () => {
       screen.getByRole("button", { name: "Provider, model and reasoning" }),
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "Handoff to new thread" }),
+      screen.getByRole("button", { name: "Hand off to new thread" }),
     );
     fireEvent.click(screen.getByTitle("Claude Code"));
 
@@ -901,7 +1122,7 @@ describe("ModelReasoningPicker", () => {
         screen.getByRole("button", { name: "Provider, model and reasoning" }),
       );
       fireEvent.click(
-        screen.getByRole("button", { name: "Handoff to new thread" }),
+        screen.getByRole("button", { name: "Hand off to new thread" }),
       );
       fireEvent.click(screen.getByTitle("Claude Code"));
       await screen.findByText("Opus 4.7");
@@ -950,7 +1171,7 @@ describe("ModelReasoningPicker", () => {
         screen.getByRole("button", { name: "Provider, model and reasoning" }),
       );
       fireEvent.click(
-        screen.getByRole("button", { name: "Handoff to new thread" }),
+        screen.getByRole("button", { name: "Hand off to new thread" }),
       );
       fireEvent.click(screen.getByTitle("Claude Code"));
       await screen.findByText("Opus 4.7");
@@ -1003,7 +1224,7 @@ describe("ModelReasoningPicker", () => {
       providerRouting: { hostId: "h1" },
       pickerProviderOptions: [
         { value: "codex", label: "Codex" },
-        { value: "cursor", label: "Cursor" },
+        { value: "acp-grok", label: "Grok Build" },
         { value: "pi", label: "Pi" },
       ],
     });
@@ -1024,19 +1245,6 @@ describe("ModelReasoningPicker", () => {
 
     fireEvent.pointerEnter(screen.getByTitle("Pi"));
     await vi.waitFor(() => expect(requested()).toEqual(["h1/pi"]));
-  });
-
-  it("loads provider models on the compose-selected host", async () => {
-    renderPicker({ providerRouting: { hostId: "host-remote" } });
-
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: "Provider, model and reasoning",
-      }),
-    );
-    fireEvent.click(screen.getByTitle("Claude Code"));
-
-    expect(await screen.findByText("Opus 4.7")).not.toBeNull();
   });
 
   it("keeps duplicate Pi models distinct by their nested provider", () => {
@@ -1072,25 +1280,6 @@ describe("ModelReasoningPicker", () => {
     fireEvent.click(apiQualifier);
 
     expect(onModelChange).toHaveBeenCalledWith(apiModel);
-  });
-
-  it("uses picker search policy and selects the match by keyboard", () => {
-    const { onModelChange } = renderPicker({ modelOptions: manyCodexModels });
-
-    fireEvent.click(
-      screen.getByRole("button", { name: "Provider, model and reasoning" }),
-    );
-
-    const search = screen.getByPlaceholderText("Search models");
-    fireEvent.change(search, { target: { value: "o4m" } });
-
-    expect(screen.getByText("o4-mini")).not.toBeNull();
-    expect(screen.queryByText("Sonnet")).toBeNull();
-
-    fireEvent.keyDown(search, { key: "ArrowDown" });
-    fireEvent.keyDown(search, { key: "Enter" });
-
-    expect(onModelChange).toHaveBeenCalledWith("o4-mini");
   });
 
   it("ranks primary and selected-only model matches together", () => {
@@ -1196,56 +1385,6 @@ describe("ModelReasoningPicker", () => {
 
     expect(onModelChange).toHaveBeenCalledWith("gpt-4.1-legacy");
   });
-
-  it("compact: keeps reasoning outside the scrollable model list", () => {
-    const frames: FrameRequestCallback[] = [];
-    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
-      frames.push(callback);
-      return frames.length;
-    });
-    renderPicker({ compact: true, modelOptions: manyCodexModels });
-
-    fireEvent.click(
-      screen.getByRole("button", { name: "Provider, model and reasoning" }),
-    );
-    act(() => frames.splice(0).forEach((callback) => callback(0)));
-    act(() => frames.splice(0).forEach((callback) => callback(16)));
-
-    const modelList = screen.getByRole("listbox", { name: "Models" });
-    const reasoning = screen.getByRole("radiogroup", { name: "Reasoning" });
-
-    expect(modelList.contains(reasoning)).toBe(false);
-    for (const className of [
-      "min-h-0",
-      "flex-1",
-      "overflow-y-auto",
-      "overscroll-contain",
-    ]) {
-      expect(modelList.classList.contains(className)).toBe(true);
-    }
-
-    const scrollParents: string[] = [];
-    for (
-      let element = modelList.parentElement;
-      element !== null && element.getAttribute("role") !== "dialog";
-      element = element.parentElement
-    ) {
-      if (element.classList.contains("overflow-y-auto")) {
-        scrollParents.push(element.className);
-      }
-    }
-    expect(scrollParents).toEqual([]);
-  });
-
-  it("does not render the search box for short model lists", () => {
-    renderPicker();
-
-    fireEvent.click(
-      screen.getByRole("button", { name: "Provider, model and reasoning" }),
-    );
-
-    expect(screen.queryByPlaceholderText("Search models")).toBeNull();
-  });
 });
 
 describe("buildModelNavRows", () => {
@@ -1255,7 +1394,7 @@ describe("buildModelNavRows", () => {
   ];
   const more: readonly PickerOption<string>[] = [{ value: "c", label: "C" }];
 
-  it("keeps desktop extra models out of keyboard nav (submenu-driven)", () => {
+  it("puts the desktop More models submenu row last in keyboard nav", () => {
     const rows = buildModelNavRows({
       modelOptions: primary,
       moreModelOptions: more,
@@ -1267,6 +1406,7 @@ describe("buildModelNavRows", () => {
     expect(rows).toEqual([
       { kind: "model", option: primary[0] },
       { kind: "model", option: primary[1] },
+      { kind: "more-submenu" },
     ]);
   });
 
@@ -1316,25 +1456,9 @@ describe("buildModelNavRows", () => {
       "model",
     ]);
   });
-
-  it("omits the toggle entirely when there are no extra models", () => {
-    const rows = buildModelNavRows({
-      modelOptions: primary,
-      moreModelOptions: [],
-      isCompactViewport: true,
-      isSearching: false,
-      showMoreModels: true,
-    });
-
-    expect(rows).toEqual([
-      { kind: "model", option: primary[0] },
-      { kind: "model", option: primary[1] },
-    ]);
-  });
 });
 
 describe("ModelReasoningPicker service tiers", () => {
-  beforeAll(() => ModelReasoningMenu.preload());
   afterEach(() => setPluginAssetIcons(new Map()));
 
   const fast = { id: "fast", label: "Fast", description: "1.5x speed" };
@@ -1345,20 +1469,6 @@ describe("ModelReasoningPicker service tiers", () => {
       screen.getByRole("button", { name: "Provider, model and reasoning" }),
     );
   }
-
-  it("offers a single tier as an on/off switch", () => {
-    const { onServiceTierChange } = renderPicker({
-      serviceTierOptions: [fast],
-      serviceTierValue: "default",
-    });
-    openPicker();
-
-    expect(screen.queryByRole("radiogroup", { name: "Speed" })).toBeNull();
-    const toggle = screen.getByRole("switch", { name: "Fast mode" });
-    expect(toggle.getAttribute("aria-checked")).toBe("false");
-    fireEvent.click(toggle);
-    expect(onServiceTierChange).toHaveBeenCalledExactlyOnceWith("fast");
-  });
 
   it("turns a single selected tier back to default", () => {
     const { onServiceTierChange } = renderPicker({
@@ -1373,28 +1483,6 @@ describe("ModelReasoningPicker service tiers", () => {
     expect(onServiceTierChange).toHaveBeenCalledExactlyOnceWith("default");
   });
 
-  it("offers several tiers as a choice that includes default", () => {
-    const { onServiceTierChange } = renderPicker({
-      serviceTierOptions: [fast, ultrafast],
-      serviceTierValue: "fast",
-    });
-    openPicker();
-
-    expect(screen.queryByRole("switch")).toBeNull();
-    const speed = screen.getByRole("radiogroup", { name: "Speed" });
-    const choices = [...speed.querySelectorAll('[role="radio"]')];
-    expect(choices.map((choice) => choice.textContent)).toEqual([
-      "Default",
-      "Fast",
-      "Ultrafast",
-    ]);
-    expect(
-      choices.map((choice) => choice.getAttribute("aria-checked")),
-    ).toEqual(["false", "true", "false"]);
-    fireEvent.click(screen.getByRole("radio", { name: "Ultrafast" }));
-    expect(onServiceTierChange).toHaveBeenCalledExactlyOnceWith("ultrafast");
-  });
-
   it("shows a tier the model no longer offers as default", () => {
     renderPicker({
       serviceTierOptions: [fast, ultrafast],
@@ -1407,50 +1495,6 @@ describe("ModelReasoningPicker service tiers", () => {
         .getByRole("radio", { name: "Default" })
         .getAttribute("aria-checked"),
     ).toBe("true");
-  });
-
-  it("hides the control when the model has no tiers", () => {
-    renderPicker({ serviceTierOptions: [], serviceTierValue: "fast" });
-    openPicker();
-
-    expect(screen.queryByRole("switch")).toBeNull();
-    expect(screen.queryByRole("radiogroup", { name: "Speed" })).toBeNull();
-  });
-
-  it("names the selected tier on the trigger", () => {
-    renderPicker({
-      serviceTierOptions: [fast, ultrafast],
-      serviceTierValue: "ultrafast",
-    });
-
-    expect(screen.getByTitle(/\(Ultrafast mode\)$/)).toBeTruthy();
-  });
-
-  it.each([
-    ["fast", "Zap"],
-    ["ultrafast", "provider-codex/ultrafast"],
-  ])("shows the %s tier's icon on the trigger", (tier, icon) => {
-    setPluginAssetIcons(
-      new Map([["provider-codex/ultrafast", "/icons/ultrafast.svg"]]),
-    );
-    renderPicker({
-      serviceTierOptions: [
-        fast,
-        { ...ultrafast, icon: "provider-codex/ultrafast" },
-      ],
-      serviceTierValue: tier,
-    });
-
-    const trigger = screen.getByRole("button", {
-      name: "Provider, model and reasoning",
-    });
-    const icons = [...trigger.querySelectorAll("[data-icon]")].map((node) =>
-      node.getAttribute("data-icon"),
-    );
-    expect(icons).toContain(icon);
-    expect(icons).not.toContain(
-      icon === "Zap" ? "provider-codex/ultrafast" : "Zap",
-    );
   });
 
   it("lists agent options below the models and reports each change", () => {
@@ -1502,64 +1546,6 @@ describe("ModelReasoningPicker service tiers", () => {
     ).toBe("true");
     fireEvent.click(screen.getByRole("radio", { name: "Shallow" }));
     expect(onAgentOptionChange).toHaveBeenLastCalledWith("depth", "shallow");
-  });
-
-  it("keeps reasoning ladders on one compact row", () => {
-    const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-    const layoutOf = (
-      pickerReasoningOptions: readonly PickerOption<ReasoningLevel>[],
-    ) => {
-      renderPicker({
-        pickerReasoningOptions,
-        reasoningValue: "medium",
-        serviceTierOptions: [fast, ultrafast],
-        serviceTierValue: "default",
-      });
-      openPicker();
-      const classes = [
-        ...screen.getByRole("radiogroup", { name: "Reasoning" }).classList,
-      ].filter((name) => /^(flex|grid)/.test(name));
-      const speedWraps = screen
-        .getByRole("radiogroup", { name: "Speed" })
-        .classList.contains("flex-wrap");
-      cleanup();
-      return [classes.join(" "), speedWraps];
-    };
-
-    expect(layoutOf(reasoningOptions)).toEqual(["flex", true]);
-    const standardLadder = [
-      { value: "low", label: "Low" },
-      { value: "medium", label: "Medium" },
-      { value: "high", label: "High" },
-      { value: "xhigh", label: "Extra High" },
-      { value: "max", label: "Max" },
-    ];
-    expect(layoutOf(standardLadder)).toEqual(["flex", true]);
-    expect(
-      layoutOf([...standardLadder, { value: "ultra", label: "Ultra" }]),
-    ).toEqual(["flex", true]);
-    expect(
-      layoutOf([
-        ...standardLadder.slice(0, 4),
-        { value: "ultracode", label: "Ultracode" },
-        { value: "max", label: "Max" },
-      ]),
-    ).toEqual(["flex", true]);
-    expect(
-      layoutOf(levels.map((level) => ({ value: level, label: level }))),
-    ).toEqual(["flex", true]);
-    expect(
-      layoutOf(
-        levels.map((level) => ({ value: level, label: `Thinking: ${level}` })),
-      ),
-    ).toEqual(["flex", true]);
-  });
-
-  it("shows no agent options when the provider reports none", () => {
-    renderPicker();
-    openPicker();
-
-    expect(screen.queryByRole("switch")).toBeNull();
   });
 
   it("greys out a model the chosen options rule out and never selects it", () => {

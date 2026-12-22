@@ -27,11 +27,11 @@ import { createTestAppHarness } from "../helpers/test-app.js";
 import { loadCorpusThreadIntoDb } from "./corpus-harness.js";
 import {
   buildThreadTimelineWithProfile,
-  retainedOutputPreviewsByCallId,
+  readRetainedOutputPreviews,
   toThreadEventWithMeta,
   withRetainedOutputPreview,
 } from "../../src/services/threads/timeline.js";
-import { shortenTimelineResponseOutputs } from "../../src/services/threads/timeline-output-shortening.js";
+import { shortenTimelineRowOutput } from "../../src/services/threads/timeline-output-shortening.js";
 
 const threadIds = [
   "thr_cdfq9maj8q",
@@ -96,6 +96,7 @@ describe.skipIf(!corpusAvailable())(
               summarizeShellCommands: true,
               includeNestedRows: false,
               isLatestPage: true,
+              omitSettledDelegationChildRows: false,
               providerId: thread.providerId,
               providerDisplayName: harness.deps.providerRegistry.get(
                 thread.providerId,
@@ -131,20 +132,17 @@ describe.skipIf(!corpusAvailable())(
             });
             durations.push(performance.now() - start);
             if (page === 0) {
-              const retainedOutputPreviews = retainedOutputPreviewsByCallId(
+              const retainedOutputPreviews = readRetainedOutputPreviews(
                 events,
                 "available",
                 Date.now(),
+              ).byCallId;
+              expected = mapTimelineRowTree(canonical.rows, (row) =>
+                shortenTimelineRowOutput(
+                  withRetainedOutputPreview(row, retainedOutputPreviews),
+                  { maxInlineOutputChars: 32_000, preview: true },
+                ),
               );
-              expected = shortenTimelineResponseOutputs(
-                {
-                  ...timeline,
-                  rows: mapTimelineRowTree(canonical.rows, (row) =>
-                    withRetainedOutputPreview(row, retainedOutputPreviews),
-                  ),
-                },
-                { maxInlineOutputChars: 32_000, preview: true },
-              ).rows;
             }
             const cursor = timeline.timelinePage.olderCursor;
             if (cursor === null) break;

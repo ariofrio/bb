@@ -30,7 +30,7 @@ interface FileListEntry {
   name: string;
 }
 
-interface ListedPath {
+export interface ListedPath {
   kind: HostPathEntryKind;
   path: string;
   name: string;
@@ -41,15 +41,20 @@ interface PathListInclusion {
   includeDirectories: boolean;
 }
 
-interface FinalizeListedPathsArgs extends PathListInclusion {
-  paths: ListedPath[];
+interface FinalizeListedPathsArgs<
+  T extends ListedPath,
+> extends PathListInclusion {
+  paths: T[];
   limit: number;
   query?: string;
   signal: AbortSignal;
 }
 
-interface FinalizedPathList {
-  paths: HostPathEntry[];
+type RankedPath<T extends ListedPath> = T &
+  Pick<HostPathEntry, "score" | "positions">;
+
+interface FinalizedPathList<T extends ListedPath> {
+  paths: RankedPath<T>[];
   truncated: boolean;
 }
 
@@ -59,6 +64,8 @@ interface ListPathsRecursivelyArgs extends PathListInclusion {
   includeHidden: boolean;
   excludeNames: ReadonlySet<string>;
   ignoredPaths: ReadonlySet<string>;
+  maxPaths: number;
+  results: ListedPath[];
 }
 
 interface ListWorkspacePathsArgs extends PathListInclusion {
@@ -66,6 +73,11 @@ interface ListWorkspacePathsArgs extends PathListInclusion {
   includeHidden: boolean;
   excludeNames: readonly string[];
   respectGitIgnore: boolean;
+}
+
+interface ListWorkspacePathCandidatesArgs extends ListWorkspacePathsArgs {
+  limit: number;
+  query?: string;
 }
 
 interface CachedListing {
@@ -83,6 +95,13 @@ const CACHED_LISTING_MAX_AGE_MS = 30_000;
 const RANKING_CHUNK_SIZE = 10_000;
 const CHUNKED_RANKING_LANE = "chunked-ranking";
 const chunkedRankingLanes = new Map<string, Promise<void>>();
+
+export function listWorkspacePathCandidates(
+  args: ListWorkspacePathCandidatesArgs,
+): Promise<ListedPath[]> {
+  if (args.query) return listWorkspacePaths(args);
+  return discoverWorkspacePaths(args, args.limit + 1);
+}
 
 export function listWorkspacePaths(
   args: ListWorkspacePathsArgs,
@@ -117,7 +136,7 @@ function refreshWorkspacePaths(
   const existing = pendingListings.get(key);
   if (existing) return existing;
   const startedAt = Date.now();
-  const listing = discoverWorkspacePaths(args)
+  const listing = discoverWorkspacePaths(args, Number.POSITIVE_INFINITY)
     .then(
       (paths) => {
         const completedAt = Date.now();
@@ -151,6 +170,7 @@ function cacheListing(key: string, listing: CachedListing): void {
 
 async function discoverWorkspacePaths(
   args: ListWorkspacePathsArgs,
+  maxPaths: number,
 ): Promise<ListedPath[]> {
   const ignoredPaths = new Set<string>();
   if (
@@ -172,7 +192,8 @@ async function discoverWorkspacePaths(
       if (entry.length > 0) ignoredPaths.add(entry.replace(/\/$/, ""));
     }
   }
-  return listPathsRecursively({
+  const results: ListedPath[] = [];
+  await listPathsRecursively({
     dir: args.root,
     root: args.root,
     includeHidden: args.includeHidden,
@@ -180,7 +201,10 @@ async function discoverWorkspacePaths(
     ignoredPaths,
     includeFiles: args.includeFiles,
     includeDirectories: args.includeDirectories,
+    maxPaths,
+    results,
   });
+  return results;
 }
 
 const ALWAYS_EXCLUDED_NAMES: ReadonlySet<string> = new Set([".git"]);
@@ -194,7 +218,7 @@ function shouldIncludePath(
     : inclusion.includeFiles;
 }
 
-function toFileListEntry(pathEntry: HostPathEntry): FileListEntry {
+function toFileListEntry(pathEntry: ListedPath): FileListEntry {
   return {
     path: pathEntry.path,
     name: pathEntry.name,
@@ -231,8 +255,8 @@ export async function finalizeListedFiles(
   };
 }
 
-function matchListedPaths(
-  items: readonly ListedPath[],
+function matchListedPaths<T extends ListedPath>(
+  items: readonly T[],
   query: string,
   limit: number,
 ) {
@@ -253,13 +277,13 @@ function throwIfPathSearchCancelled(signal: AbortSignal): void {
   }
 }
 
-async function rankListedPathsInChunks(
-  items: readonly ListedPath[],
+async function rankListedPathsInChunks<T extends ListedPath>(
+  items: readonly T[],
   query: string,
   limit: number,
   signal: AbortSignal,
 ) {
-  const candidates: ListedPath[] = [];
+  const candidates: T[] = [];
   for (let start = 0; start < items.length; start += RANKING_CHUNK_SIZE) {
     await yieldToEventLoop();
     throwIfPathSearchCancelled(signal);
@@ -273,8 +297,8 @@ async function rankListedPathsInChunks(
   return matchListedPaths(candidates, query, limit);
 }
 
-async function rankListedPaths(
-  items: readonly ListedPath[],
+async function rankListedPaths<T extends ListedPath>(
+  items: readonly T[],
   query: string,
   limit: number,
   signal: AbortSignal,
@@ -287,14 +311,14 @@ async function rankListedPaths(
   );
 }
 
-export async function finalizeListedPaths(
-  args: FinalizeListedPathsArgs,
-): Promise<FinalizedPathList> {
+export async function finalizeListedPaths<T extends ListedPath>(
+  args: FinalizeListedPathsArgs<T>,
+): Promise<FinalizedPathList<T>> {
   throwIfPathSearchCancelled(args.signal);
   const pathEntries = args.paths.filter((pathEntry) =>
     shouldIncludePath(pathEntry.kind, args),
   );
-  let rankedEntries: HostPathEntry[];
+  let rankedEntries: RankedPath<T>[];
 
   if (args.query) {
     const matches = await rankListedPaths(
@@ -330,10 +354,12 @@ export async function finalizeListedPaths(
 
 async function listPathsRecursively(
   args: ListPathsRecursivelyArgs,
-): Promise<ListedPath[]> {
+): Promise<void> {
+  if (args.results.length >= args.maxPaths) return;
   const entries = await fs.readdir(args.dir, { withFileTypes: true });
-  const results: ListedPath[] = [];
+  const results = args.results;
   for (const entry of entries) {
+    if (results.length >= args.maxPaths) return;
     if (ALWAYS_EXCLUDED_NAMES.has(entry.name)) continue;
     if (args.excludeNames.has(entry.name)) continue;
     if (!args.includeHidden && entry.name.startsWith(".")) continue;
@@ -356,11 +382,10 @@ async function listPathsRecursively(
           name: entry.name,
         });
       }
-      const childResults = await listPathsRecursively({
+      await listPathsRecursively({
         ...args,
         dir: fullPath,
       });
-      for (const childResult of childResults) results.push(childResult);
       continue;
     }
 
@@ -372,5 +397,4 @@ async function listPathsRecursively(
       });
     }
   }
-  return results;
 }

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { Suspense, useEffect } from "react";
+import { useEffect } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -51,11 +51,11 @@ function NavigationControls() {
   const navigate = useNavigate();
   return (
     <>
-      <button onClick={() => navigate("/")}>compose</button>
-      <button onClick={() => navigate("/plugins/docs/docs/work/today.md")}>
+      <button onClick={() => void navigate("/")}>compose</button>
+      <button onClick={() => void navigate("/plugins/docs/docs/work/today.md")}>
         plugin
       </button>
-      <button onClick={() => navigate("/threads/thread-1")}>thread</button>
+      <button onClick={() => void navigate("/threads/thread-1")}>thread</button>
     </>
   );
 }
@@ -86,27 +86,6 @@ describe("SplitWorkspaceRoute", () => {
     fireEvent.click(screen.getByRole("button", { name: "thread" }));
     expect(screen.getByTestId("route-content").textContent).toBe("thread");
     expect(workspaceLifecycle).toEqual({ mounts: 1, unmounts: 0 });
-  });
-
-  it("passes the plugin id from the full-window detail URL to PluginsView", async () => {
-    render(
-      <MemoryRouter initialEntries={["/plugins/github"]}>
-        <Routes>
-          <Route
-            path="*"
-            element={
-              <Suspense fallback={null}>
-                <SplitWorkspaceRoute />
-              </Suspense>
-            }
-          />
-        </Routes>
-      </MemoryRouter>,
-    );
-
-    expect((await screen.findByTestId("tools-view")).textContent).toBe(
-      "github",
-    );
   });
 });
 

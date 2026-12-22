@@ -25,6 +25,21 @@ describe("retiredSdkMemberWarnings", () => {
       "const { diffFiles, diffBranches: branches, list } = bb.sdk.environments;",
       ["diffBranches", "diffFiles"],
     ],
+    [
+      "the Viewed methods",
+      "await sdk.environments.experimental_markDiffViewed(args); const { experimental_diffViewed } = bb.sdk.environments;",
+      ["experimental_diffViewed", "experimental_markDiffViewed"],
+    ],
+    [
+      "the pull request methods",
+      "await bb.sdk.environments.pullRequest({ environmentId }) as never; const { mergePullRequest, markPullRequestReady: ready } = sdk.environments; sdk.environments?.markPullRequestDraft(args);",
+      [
+        "markPullRequestDraft",
+        "markPullRequestReady",
+        "mergePullRequest",
+        "pullRequest",
+      ],
+    ],
   ])("flags %s", (_label, source, names) => {
     expect(retiredNames(source)).toEqual(names);
   });
@@ -32,7 +47,7 @@ describe("retiredSdkMemberWarnings", () => {
   it("leaves the environment record's status and the remaining methods alone", () => {
     expect(
       retiredNames(
-        "environment.status === 'ready'; sdk.environments.get({ id }); sdk.environments.list();",
+        "environment.status === 'ready'; sdk.environments.get({ id }); sdk.environments.list(); sdk.plugins.callRpc({ method: \"pullRequests\" });",
       ),
     ).toEqual([]);
   });
@@ -85,9 +100,21 @@ describe("retiredSdkMemberWarnings", () => {
   it("leaves the panel controller and unrelated openPanel keys alone", () => {
     expect(
       retiredSdkMemberWarnings(
-        "panel.openTab({ tab }); ctx.experimental_panel.toggleTab({ tab }); const deps = { openPanel: () => true };",
+        "panel.openTab({ tab }); ctx.panel.toggleTab({ tab }); const deps = { openPanel: () => true }; renderSlot(Tab, { experimental_panel: { openTab } });",
       ),
     ).toEqual([]);
+  });
+
+  it.each([
+    ["member access", "ctx.experimental_panel.toggleTab({ tab });"],
+    [
+      "a destructured callback parameter",
+      "run({ threadId, experimental_panel }) { experimental_panel.close(); }",
+    ],
+  ])("flags the renamed context panel through %s", (_label, source) => {
+    expect(retiredSdkMemberWarnings(source)).toEqual([
+      expect.stringContaining("ctx.experimental_panel is renamed to ctx.panel"),
+    ]);
   });
 });
 

@@ -11,6 +11,7 @@ import {
   getThread,
   listStoredTurnStartedKeys,
   noopNotifier,
+  supersedeQueuedRetriesInTransaction,
   updateThread,
   type StoredTurnRequestEventRow,
 } from "@bb/db";
@@ -86,8 +87,10 @@ interface ClientTurnRequestedEventArgs {
   initiator: ThreadTurnInitiator;
   input: PromptInput[];
   inputGroups?: PromptInput[][];
+  originPluginId: string | null;
   requestMethod: "thread/start" | "turn/start";
   senderThreadId: string | null;
+  senderUserId: string | null;
   source: "spawn" | "tell";
   systemMessageKind?: SystemMessageKind;
   systemMessageSubject?: SystemMessageSubject | null;
@@ -209,6 +212,10 @@ function buildClientTurnRequestedEventData(
         }
       : {}),
     senderThreadId: args.senderThreadId,
+    senderUserId: args.senderUserId,
+    ...(args.originPluginId !== null
+      ? { originPluginId: args.originPluginId }
+      : {}),
     ...(args.systemMessageKind !== undefined
       ? { systemMessageKind: args.systemMessageKind }
       : {}),
@@ -312,7 +319,10 @@ function applyUserTurnReadForEvent(
   if (args.type !== "client/turn/requested") {
     return null;
   }
-  if (args.data.initiator !== "user") {
+  if (
+    args.data.initiator !== "user" ||
+    args.data.originPluginId !== undefined
+  ) {
     return null;
   }
 
@@ -465,13 +475,18 @@ function assertStoredTurnStartedForEvents(
 export function appendThreadEvent<TType extends ThreadEventType>(
   deps: Pick<AppDeps, "db" | "hub">,
   args: AppendThreadEventArgs<TType>,
+  beforeAppendInTransaction?: (args: { tx: DbTransaction }) => void,
 ): number;
 export function appendThreadEvent(
   deps: Pick<AppDeps, "db" | "hub">,
   args: AppendThreadEventArgs,
+  beforeAppendInTransaction?: (args: { tx: DbTransaction }) => void,
 ): number {
   const result = deps.db.transaction(
-    (tx) => appendThreadEventInTransactionWithAttention(tx, args),
+    (tx) => {
+      beforeAppendInTransaction?.({ tx });
+      return appendThreadEventInTransactionWithAttention(tx, args);
+    },
     { behavior: "immediate" },
   );
   deps.hub.notifyThread(
@@ -544,12 +559,20 @@ export function appendPreparedClientTurnRequestedEventWithNotificationInTransact
     db,
     buildClientTurnRequestedEventArgs(args),
   );
+  const supersededRetries = supersedeQueuedRetriesInTransaction(db, {
+    threadId: args.threadId,
+    retryOfTurnRequestId: args.retryOf?.requestId ?? null,
+  });
+  const notificationChanges = buildAppendThreadEventNotificationChanges(
+    result.readStateUpdate,
+  );
   return {
     requestId: args.requestId,
     sequence: result.sequence,
-    notificationChanges: buildAppendThreadEventNotificationChanges(
-      result.readStateUpdate,
-    ),
+    notificationChanges:
+      supersededRetries > 0
+        ? [...notificationChanges, "queue-changed"]
+        : notificationChanges,
     notificationMetadata: buildAppendThreadEventNotificationMetadata({
       sequence: result.sequence,
       readStateUpdate: result.readStateUpdate,
@@ -647,7 +670,7 @@ export function buildCwdBranchEntries(
     {
       type: "step",
       key: WORKSPACE_PROVISIONING_STEP_KEYS.workspacePath,
-      text: `Using workspace: ${args.path}`,
+      text: `Using folder: ${args.path}`,
       status: "completed",
       startedAt: now,
     },

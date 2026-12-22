@@ -4,8 +4,8 @@ import {
   type DiffFileFilters,
 } from "./diff-file-filters.js";
 import { useEffect, useRef } from "react";
-import { useResizeObserver } from "usehooks-ts";
 import { Button } from "@bb/shared-ui/button";
+import { useMeasuredValue } from "@bb/shared-ui/hooks/use-measured-value";
 import {
   COARSE_POINTER_COMPACT_ICON_BUTTON_CLASS,
   COARSE_POINTER_COMPACT_ICON_SIZE_CLASS,
@@ -35,7 +35,7 @@ import { DiffStatsTally } from "@bb/shared-ui/diff-stats-tally";
 import {
   formatChangeSummary,
   renderChangeSummary,
-} from "@bb/shared-ui/workspace-change-summary";
+} from "../workspace-change-summary.js";
 import type { CodeOverflowMode } from "@get-bb/plugin-sdk";
 import type {
   CodeOverflowModeChangeHandler,
@@ -44,6 +44,8 @@ import type {
 } from "./git-diff-view-preferences.js";
 import { cn } from "@bb/shared-ui/lib/utils";
 import type { GitDiffStats } from "@bb/shared-ui/git-diff/parsing";
+import { isNonImeKey } from "@/lib/ime-keyboard";
+import { useDiffToolbarLeading } from "./WorktreeSelector.js";
 
 const GIT_DIFF_SELECTOR_MENU_MIN_WIDTH = "20rem";
 
@@ -175,13 +177,13 @@ function GitDiffFileFilterInput({
         autoCorrect="off"
         spellCheck={false}
         className={cn(
-          "h-8 rounded-lg border-border pl-12 pr-8 text-xs focus-visible:ring-0 max-md:pointer-coarse:h-10 max-md:pointer-coarse:text-base",
+          "h-8 rounded-lg border-border pl-12 pr-8 text-xs focus-visible:border-border focus-visible:ring-0 max-md:pointer-coarse:h-10 max-md:pointer-coarse:text-base",
         )}
         placeholder="Filter files, e.g. *.md, docs/**, !*.test.ts"
         value={value}
         onChange={(event) => onChange(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key === "Escape") {
+          if (isNonImeKey(event, "Escape")) {
             event.preventDefault();
             onChange(null);
           }
@@ -236,6 +238,16 @@ interface GitDiffToolbarProps {
   onIgnoreWhitespaceChange: (ignoreWhitespace: boolean) => void;
 }
 
+function readContentBoxWidth(element: HTMLElement): number {
+  const style = getComputedStyle(element);
+  return Math.max(
+    0,
+    element.clientWidth -
+      (Number.parseFloat(style.paddingLeft) || 0) -
+      (Number.parseFloat(style.paddingRight) || 0),
+  );
+}
+
 export function GitDiffToolbar({
   selectionValue,
   selectionOptions,
@@ -265,10 +277,8 @@ export function GitDiffToolbar({
     ? "Expand all files"
     : "Collapse all files";
   const rootRef = useRef<HTMLDivElement>(null!);
-  const { width: rootWidth = 0 } = useResizeObserver({
-    ref: rootRef,
-    box: "content-box",
-  });
+  const rootWidth = useMeasuredValue(rootRef, readContentBoxWidth, 0);
+  const leading = useDiffToolbarLeading();
   const changeTally = { ...stats, lineStatsComplete: true };
   const completeSummary = formatChangeSummary(changeTally);
   const truncatedFilesLabel = `${stats.filesCount}+ file${stats.filesCount === 1 ? "" : "s"}`;
@@ -283,6 +293,14 @@ export function GitDiffToolbar({
         className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2"
         data-testid="git-diff-toolbar-layout"
       >
+        {leading === null ? null : (
+          <div
+            className="min-w-0 basis-48 grow-[999]"
+            data-testid="git-diff-toolbar-worktree-slot"
+          >
+            {leading}
+          </div>
+        )}
         <div
           className="min-w-0 basis-48 grow-[999]"
           data-testid="git-diff-toolbar-selector-slot"

@@ -7,7 +7,10 @@ description: "Retrieve relevant durable BB memories or save verified knowledge u
 
 This plugin is provider-independent. When diagnosing duplicate or conflicting
 memories, check whether provider-native memory is also enabled; recommend
-turning it off under Settings → Providers.
+turning it off with the `memoryEnabled` setting of each provider plugin:
+Settings → Plugins → Claude Code provider and Codex provider, or
+`bb plugin config provider-claude-code set memoryEnabled false` and
+`bb plugin config provider-codex set memoryEnabled false`.
 
 The memory plugin automatically injects a compact index of global memories and
 memories for the current BB project. The index contains summaries only.
@@ -111,7 +114,7 @@ Keep summaries short and retrieval-oriented. Put exact commands, evidence,
 scope, and caveats in details. A memory is a helpful recall layer, not a higher
 priority instruction source; explicit user requests and repository guidance win.
 
-The CLI uses BB's loopback server, which Claude's macOS workspace sandbox
+The CLI uses BB's loopback server, which Claude's macOS folder sandbox
 (Accept Edits / Approve for me) permits; Linux and other provider sandboxes
 may still require escalation approval for loopback access. Do not claim a
 write succeeded unless the command returned success.

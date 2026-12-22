@@ -1,7 +1,11 @@
-import { environments, threads, type DbConnection } from "@bb/db";
-import { and, eq, inArray, isNull, ne } from "drizzle-orm";
+import {
+  listLiveThreadHosts,
+  listReadyEnvironmentWatchTargets,
+  type DbConnection,
+} from "@bb/db";
 import {
   realtimeSubscriptionTargetKey,
+  resolveEnvironmentMergeBaseBranch,
   type EnvironmentChangeKind,
   type ThreadChangeKind,
   type ThreadEventType,
@@ -316,26 +320,10 @@ export class WatchInterestCoordinator {
       offset < environmentIds.length;
       offset += WATCH_TARGET_QUERY_BATCH_SIZE
     ) {
-      const rows = this.deps.db
-        .select({
-          id: environments.id,
-          hostId: environments.hostId,
-          path: environments.path,
-        })
-        .from(environments)
-        .where(
-          and(
-            inArray(
-              environments.id,
-              environmentIds.slice(
-                offset,
-                offset + WATCH_TARGET_QUERY_BATCH_SIZE,
-              ),
-            ),
-            eq(environments.status, "ready"),
-          ),
-        )
-        .all();
+      const rows = listReadyEnvironmentWatchTargets(
+        this.deps.db,
+        environmentIds.slice(offset, offset + WATCH_TARGET_QUERY_BATCH_SIZE),
+      );
       for (const environment of rows) {
         if (!environment.path) continue;
         resolved.set(
@@ -350,6 +338,8 @@ export class WatchInterestCoordinator {
               workspaceContext: workspaceContextFromPath({
                 path: environment.path,
               }),
+              mergeBaseBranch:
+                resolveEnvironmentMergeBaseBranch(environment) ?? null,
             },
           },
         );
@@ -360,26 +350,10 @@ export class WatchInterestCoordinator {
       offset < threadIds.length;
       offset += WATCH_TARGET_QUERY_BATCH_SIZE
     ) {
-      const rows = this.deps.db
-        .select({
-          id: threads.id,
-          environmentId: environments.id,
-          hostId: environments.hostId,
-        })
-        .from(threads)
-        .innerJoin(environments, eq(threads.environmentId, environments.id))
-        .where(
-          and(
-            inArray(
-              threads.id,
-              threadIds.slice(offset, offset + WATCH_TARGET_QUERY_BATCH_SIZE),
-            ),
-            isNull(threads.deletedAt),
-            isNull(threads.archivedAt),
-            ne(environments.status, "destroyed"),
-          ),
-        )
-        .all();
+      const rows = listLiveThreadHosts(
+        this.deps.db,
+        threadIds.slice(offset, offset + WATCH_TARGET_QUERY_BATCH_SIZE),
+      );
       for (const thread of rows) {
         resolved.set(
           realtimeSubscriptionTargetKey({
@@ -389,7 +363,6 @@ export class WatchInterestCoordinator {
           {
             hostId: thread.hostId,
             threadStorageTarget: {
-              environmentId: thread.environmentId,
               threadId: thread.id,
             },
           },

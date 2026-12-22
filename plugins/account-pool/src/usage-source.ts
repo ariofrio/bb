@@ -1,5 +1,5 @@
 import { type BbPluginApi } from "@get-bb/plugin-sdk";
-import type { AccountSummary } from "./contracts.js";
+import { accountPlan, type AccountSummary } from "./contracts.js";
 import type { AccountPoolHub } from "./hub.js";
 import {
   usageSourceRpcContract,
@@ -21,17 +21,6 @@ export function usageWindowLabel(
     : `${minutes / 60} hour limit`;
 }
 
-export function usagePlanLabel(
-  account: Pick<AccountSummary, "subscriptionType" | "rateLimitTier">,
-): string | null {
-  const maxMatch = (account.rateLimitTier ?? "").match(/max_(\d+)x/u);
-  if (maxMatch) return `Max (${maxMatch[1]}x)`;
-  const subscription = account.subscriptionType;
-  return subscription
-    ? subscription.charAt(0).toUpperCase() + subscription.slice(1)
-    : null;
-}
-
 function accountKey(account: AccountSummary): string | null {
   return account.provider === "codex"
     ? account.codexAccountId
@@ -42,12 +31,23 @@ function accountKey(account: AccountSummary): string | null {
       : null;
 }
 
-export function registerUsageSource(bb: BbPluginApi, hub: AccountPoolHub) {
+async function subscriptionAccounts(
+  hub: AccountPoolHub,
+): Promise<AccountSummary[]> {
+  const { accounts } = await hub.status();
+  return accounts.filter((account) => account.kind === "oauth");
+}
+
+export function registerUsageSource(
+  bb: BbPluginApi,
+  hub: AccountPoolHub,
+  now: () => number = () => Date.now(),
+) {
   bb.rpc.register(
     usageSourceRpcContract,
     {
       async [usageListMethod]() {
-        const { accounts } = await hub.status();
+        const accounts = await subscriptionAccounts(hub);
         return {
           label: "Account Pooler",
           resources: accounts.map((account) => ({
@@ -63,14 +63,13 @@ export function registerUsageSource(bb: BbPluginApi, hub: AccountPoolHub) {
       },
       async [usageFetchMethod]({ resourceId, refresh }) {
         if (
-          !(await hub.status()).accounts.some(
+          !(await subscriptionAccounts(hub)).some(
             (account) => account.id === resourceId,
           )
         )
           throw new Error("Usage resource no longer exists.");
         await hub.refreshUsage(resourceId, refresh);
-        const { accounts: allAccounts } = await hub.status();
-        const accounts = allAccounts.filter(
+        const accounts = (await subscriptionAccounts(hub)).filter(
           (account) => account.id === resourceId,
         );
         if (accounts.length === 0)
@@ -105,29 +104,12 @@ export function registerUsageSource(bb: BbPluginApi, hub: AccountPoolHub) {
               cost: null,
             });
           };
-          if (account.limitWindows.length > 0) {
-            for (const window of account.limitWindows) {
-              add(
-                window.slot,
-                usageWindowLabel(window.windowMinutes, window.slot),
-                window.utilization,
-                window.resetAt,
-                null,
-              );
-            }
-          } else {
+          for (const window of account.limitWindows) {
             add(
-              "five-hour",
-              "Five-hour limit",
-              account.fiveHourUtilization,
-              account.fiveHourResetAt,
-              null,
-            );
-            add(
-              "weekly",
-              "Weekly limit",
-              account.sevenDayUtilization,
-              account.sevenDayResetAt,
+              window.slot,
+              usageWindowLabel(window.windowMinutes, window.slot),
+              window.utilization,
+              window.resetAt,
               null,
             );
           }
@@ -141,22 +123,39 @@ export function registerUsageSource(bb: BbPluginApi, hub: AccountPoolHub) {
                 family,
               );
           }
+          const plan = accountPlan(account);
           const accountFields = {
-            plan: account.subscriptionType
-              ? {
-                  id: account.subscriptionType.toLowerCase(),
-                  multiplier:
-                    Number(account.rateLimitTier?.match(/max_(\d+)x/u)?.[1]) ||
-                    null,
-                }
-              : null,
+            plan: plan ? { id: plan.id, multiplier: null } : null,
             accountEmail: account.email,
-            planLabel: usagePlanLabel(account),
+            planLabel: plan?.label ?? null,
           };
+          const currentTime = now();
+          const hasCurrentWindow =
+            account.limitWindows.some(
+              (window) =>
+                window.utilization !== null &&
+                (window.resetAt === null || window.resetAt > currentTime),
+            ) ||
+            Object.values(account.familyWeekly).some(
+              (window) =>
+                window !== null &&
+                window.utilization !== null &&
+                (window.resetAt === null || window.resetAt > currentTime),
+            );
+          const checkFailure = hub.usageCheckFailure(account.id);
+          const surfaceCheckFailure =
+            refresh || account.observedAt === null || !hasCurrentWindow;
           const error =
             (account.error === null
               ? null
               : "Usage could not be collected for this account. Try refreshing usage.") ??
+            (surfaceCheckFailure
+              ? checkFailure === "rate-limited"
+                ? `${account.provider === "claude" ? "Anthropic" : "OpenAI"} is rate-limiting usage checks for this account.`
+                : checkFailure === "failed"
+                  ? "Couldn’t check usage for this account."
+                  : null
+              : null) ??
             (account.observedAt === null
               ? "Usage has not been observed for this account."
               : null);
@@ -184,7 +183,7 @@ export function registerUsageSource(bb: BbPluginApi, hub: AccountPoolHub) {
     {
       experimental_discoverable: true,
       experimental_description:
-        "Usage windows for Account Pooler's shared accounts, independent of routing settings and host-local credentials.",
+        "Usage windows for Account Pooler's signed-in subscription accounts, independent of routing settings and host-local credentials. API-key accounts have no usage windows and are not listed.",
     },
   );
 }

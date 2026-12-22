@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { makeThreadListEntry } from "../../../.ladle/story-fixtures";
 import { StoryCard, StoryRow } from "../../../.ladle/story-card";
 import type { ThreadListEntry } from "@bb/domain";
@@ -6,7 +7,7 @@ import {
   experimental_THREAD_ACTION_GROUPS,
   type PluginThreadActionsInlineItem,
 } from "@get-bb/plugin-sdk";
-import { threadListEntryActionTarget } from "@/lib/thread-actions/thread-action-target";
+import { holdSidebarThreads } from "@/test/fixtures/related-threads";
 import { ThreadActionsProvider } from "./ThreadActionsProvider";
 import {
   ThreadActionsContextMenu,
@@ -30,7 +31,7 @@ function Stage({ children }: { children: ReactNode }) {
 function Menu({ thread }: { thread: ThreadListEntry }) {
   return (
     <ThreadActionsMenu
-      thread={threadListEntryActionTarget(thread)}
+      thread={thread}
       trigger={(props) => (
         <button {...props} type="button" aria-label="Thread actions">
           ...
@@ -56,6 +57,14 @@ export function Overview() {
     id: "thr_archived",
     archivedAt: 150,
   });
+  const queryClient = useQueryClient();
+  useState(() =>
+    holdSidebarThreads(queryClient, [
+      readThread,
+      unreadPinnedThread,
+      archivedThread,
+    ]),
+  );
 
   return (
     <StoryCard>
@@ -86,9 +95,9 @@ export function Overview() {
 
 export function OutsideClickDismissal() {
   const [activations, setActivations] = useState(0);
-  const thread = threadListEntryActionTarget(
-    makeThreadListEntry({ id: "thr_menu" }),
-  );
+  const [thread] = useState(() => makeThreadListEntry({ id: "thr_menu" }));
+  const queryClient = useQueryClient();
+  useState(() => holdSidebarThreads(queryClient, [thread]));
   const inline: PluginThreadActionsInlineItem[] = [
     {
       key: "fixture",

@@ -2,6 +2,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { eq } from "drizzle-orm";
+import { skillFrontmatterBlock } from "@bb/skill-index/metadata";
 import { hostDaemonSessions } from "@bb/db";
 import {
   hostDaemonCommandSchema,
@@ -63,6 +64,14 @@ export function listQueuedCommands(
     .map((queued) => hostDaemonRpcCommandSchema.parse(queued.command));
 }
 
+export function listPendingQueuedCommandsForHost(
+  hostId: string,
+): QueuedCommand[] {
+  return pendingHostRpcRequests.filter(
+    (queued) => queued.row.hostId === hostId,
+  );
+}
+
 export function listQueuedThreadCommands(
   harness: TestAppHarness,
   type: HostDaemonCommand["type"],
@@ -106,6 +115,13 @@ interface RegisterTestHostRpcCaptureArgs {
   onInspectGitSource?: (
     command: Extract<HostDaemonRpcCommand, { type: "host.inspect_git_source" }>,
   ) => void;
+  gitCheckoutInspectionResult?: HostDaemonOnlineRpcResult<"host.inspect_git_checkout">;
+  onInspectGitCheckout?: (
+    command: Extract<
+      HostDaemonRpcCommand,
+      { type: "host.inspect_git_checkout" }
+    >,
+  ) => void;
 }
 
 export interface TestHostRpcSocket {
@@ -134,7 +150,9 @@ function readWorkspaceAgentContextFromDisk(
         {
           kind: "file" as const,
           directoryName,
-          content: readFileSync(skillFilePath, "utf8"),
+          frontmatter: skillFrontmatterBlock(
+            readFileSync(skillFilePath, "utf8"),
+          ),
         },
       ];
     } catch {
@@ -156,6 +174,7 @@ function readWorkspaceAgentContextFromDisk(
     projectSkills,
     projectSkillsTruncated: false,
     sharedSkills: [],
+    folders: [],
   };
 }
 
@@ -173,6 +192,34 @@ function respondToRuntimeWorkspaceFileCommand(
       commandType: command.type,
       ok: true,
       result: readWorkspaceAgentContextFromDisk(command.rootPath),
+    }),
+    sessionId: args.sessionId,
+  });
+  return true;
+}
+
+function respondToFindGitReposCommand(
+  deps: Pick<TestAppHarness, "hub">,
+  args: RegisterTestHostRpcCaptureArgs,
+  message: HostDaemonOnlineRpcRequestMessage,
+): boolean {
+  const command = message.command;
+  if (command.type !== "host.find_git_repos") return false;
+  deps.hub.recordHostOnlineRpcResponse({
+    message: hostDaemonOnlineRpcResponseMessageSchema.parse({
+      type: "host-rpc.response",
+      requestId: message.requestId,
+      commandType: command.type,
+      ok: true,
+      result: {
+        folders: command.folderPaths.map((folderPath) => ({
+          path: folderPath,
+          exists: true,
+          gitRoot: null,
+          repos: [],
+          truncated: false,
+        })),
+      },
     }),
     sessionId: args.sessionId,
   });
@@ -222,6 +269,7 @@ function buildDefaultGitSourceInspectionResult(): HostDaemonOnlineRpcResult<"hos
     hasUncommittedChanges: false,
     operation: { kind: "none" },
     originDefaultBranch: "origin/main",
+    defaultWorktreeBaseBranch: "origin/main",
   };
 }
 
@@ -282,6 +330,7 @@ function nextTestRpcCursor(
   deps: Pick<TestAppHarness, "db">,
   hostId: string,
 ): number {
+  // oxlint-disable-next-line typescript/no-meaningless-void-operator -- marks an intentionally unused binding
   void deps;
   const previousCursor = Math.max(testRpcCursorByHost.get(hostId) ?? 0);
   const nextCursor = previousCursor + 0.0001;
@@ -289,11 +338,6 @@ function nextTestRpcCursor(
   return nextCursor;
 }
 
-/**
- * Registers the capturing daemon socket for a host and returns it, so a test
- * that reconnects a host can hand the same socket to the real
- * `onDaemonSocketOpen` instead of replacing the capture with a stub.
- */
 export function registerTestHostRpcCapture(
   deps: Pick<TestAppHarness, "db" | "hub">,
   args: RegisterTestHostRpcCaptureArgs,
@@ -412,6 +456,9 @@ export function registerTestHostRpcCapture(
       if (respondToRuntimeWorkspaceFileCommand(deps, args, message)) {
         return;
       }
+      if (respondToFindGitReposCommand(deps, args, message)) {
+        return;
+      }
       if (respondToProviderModelListCommand(deps, args, message)) {
         return;
       }
@@ -429,6 +476,22 @@ export function registerTestHostRpcCapture(
             result:
               args.gitBranchOptionsResult ??
               buildDefaultGitBranchOptionsResult(command.selectedBranch),
+          }),
+          sessionId: args.sessionId,
+        });
+        return;
+      }
+      if (command.type === "host.inspect_git_checkout") {
+        args.onInspectGitCheckout?.(command);
+        deps.hub.recordHostOnlineRpcResponse({
+          message: hostDaemonOnlineRpcResponseMessageSchema.parse({
+            type: "host-rpc.response",
+            requestId: message.requestId,
+            commandType: command.type,
+            ok: true,
+            result: args.gitCheckoutInspectionResult ?? {
+              checkout: buildDefaultGitSourceInspectionResult().checkout,
+            },
           }),
           sessionId: args.sessionId,
         });
@@ -496,6 +559,12 @@ function isCapturedRpcForHarness(
       .where(eq(hostDaemonSessions.hostId, queued.row.hostId))
       .get() !== undefined
   );
+}
+
+export function forgetQueuedCommand(queued: QueuedCommand): void {
+  if (queued.rpcRequest) {
+    removePendingHostRpcRequest(queued.rpcRequest.requestId);
+  }
 }
 
 export async function waitForQueuedCommand(
@@ -571,6 +640,7 @@ export async function reportQueuedCommandSuccess<
   });
   removePendingHostRpcRequest(queued.rpcRequest.requestId);
   await sleep(0);
+  // oxlint-disable-next-line typescript/no-meaningless-void-operator -- marks an intentionally unused binding
   void args;
   return new Response(null, { status: 200 });
 }
@@ -624,6 +694,7 @@ export async function reportQueuedCommandError(
   });
   removePendingHostRpcRequest(queued.rpcRequest.requestId);
   await sleep(0);
+  // oxlint-disable-next-line typescript/no-meaningless-void-operator -- marks an intentionally unused binding
   void auth;
   return new Response(null, { status: 200 });
 }

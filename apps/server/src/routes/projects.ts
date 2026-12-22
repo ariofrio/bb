@@ -1,4 +1,10 @@
 import {
+  operationComplete,
+  operationInProgress,
+} from "../services/lib/operation-response.js";
+import { searchWorkspaceFolderPaths } from "../services/projects/workspace-path-search.js";
+import { listEnvironmentExtraFolderPaths } from "../services/environments/environment-workspace-folders.js";
+import {
   projectMachineEnvironmentView,
   replaceMachineEnvironment,
 } from "../services/machines/environment-settings.js";
@@ -6,7 +12,7 @@ import {
   setMachineEnvironmentVariable,
   deleteMachineEnvironmentVariable,
 } from "../services/machines/environment-storage.js";
-import { getGateAuthKind } from "../request-context.js";
+import { isMachineRequest } from "../request-access.js";
 import {
   countProjectSources,
   findOrCreateProjectByLocalPathSource,
@@ -14,10 +20,16 @@ import {
   getProjectExecutionDefaults,
   getPublicProjectByLocalPathSource,
   deleteProjectSource,
+  deleteProjectSourceFolder,
   getProjectSourceByHost,
   getProjectSourceForProject,
   listProjectExecutionDefaultsByProjectIds,
   listPublicProjects,
+  listPinnedSidebarThreads,
+  getSidebarAttentionSummary,
+  listSidebarAttentionThreadIds,
+  type ThreadWithPendingInteractionState,
+  listProjectSourceFolders,
   listProjectSourcesByProjectIds,
   listThreadSections,
   listThreadsWithPendingInteractionStateForProjects,
@@ -26,6 +38,7 @@ import {
   updateProjectSource,
   setProjectGitRemoteUrlIfMissing,
   type ReorderProjectResult,
+  getEnvironment,
 } from "@bb/db";
 import {
   projectListIncludeOptionSchema,
@@ -35,6 +48,7 @@ import {
   type ProjectBranchesQuery,
   type ProjectListQuery,
   type ProjectResponse,
+  type SidebarBootstrapQuery,
   type ProjectWithThreadsResponse,
   type PublicApiSchema,
 } from "@bb/server-contract";
@@ -42,6 +56,7 @@ import type { Hono } from "hono";
 import type { AppDeps } from "../types.js";
 import { COMMAND_TIMEOUT_MS } from "../constants.js";
 import { ApiError } from "../errors.js";
+import { readMultipartFormData } from "./multipart-form-data.js";
 import {
   copyProjectAttachments,
   createAttachmentContentResponse,
@@ -52,18 +67,22 @@ import {
   requireProject,
   requirePublicProject,
   requirePublicStandardProject,
+  requirePublicThread,
 } from "../services/lib/entity-lookup.js";
-import {
-  isWindowsHostPath,
-  PROMPT_HISTORY_ENTRY_LIMIT,
-} from "@bb/domain";
+import { resolveNewThreadExecution } from "../services/threads/project-execution-defaults.js";
+import { isWindowsHostPath, PROMPT_HISTORY_ENTRY_LIMIT } from "@bb/domain";
 import { toThreadListEntryResponses } from "../services/threads/thread-runtime-display.js";
+import { readSidebarThreadPage } from "../services/threads/sidebar-thread-page.js";
 import { callHostRetryableOnlineRpc } from "../services/hosts/online-rpc.js";
 import {
   cloneProjectSourceOnHost,
   registerProjectSourceOnHost,
   projectSourceHostConflict,
 } from "../services/projects/project-source-setup.js";
+import {
+  addProjectSourceFolder,
+  updateProjectSourceFolder,
+} from "../services/projects/project-source-folders.js";
 import {
   deleteProjectSkill,
   listProjectSkillFiles,
@@ -80,7 +99,6 @@ import {
   beginProjectDeletion,
   requestProjectDeletionAdvance,
 } from "../services/projects/project-deletion.js";
-import { resolveDefaultWorktreeBaseBranch } from "../services/projects/worktree-base-branch.js";
 import { listProjectPromptHistory } from "../services/prompt-history.js";
 import { parsePathKindInclusion } from "./path-list-inclusion.js";
 import {
@@ -100,12 +118,13 @@ import {
 import { resolveSharedSkills } from "../services/skills/shared-skills.js";
 import {
   providerHasNativeRootSurface,
-  scanProviderNativeRoots,
+  listProviderNativeCommands,
 } from "../services/providers/native-roots.js";
 import { assertUsableHostId } from "../services/hosts/primary-host.js";
 import { listProviderLiveCommands } from "../services/providers/provider-live-commands.js";
 import {
   resolveProjectCommandWorkspace,
+  resolveProjectSkillWorkspace,
   resolveProjectWorkspaceTarget,
 } from "../services/projects/project-workspace.js";
 
@@ -226,13 +245,16 @@ function buildProjectsWithThreadsResponse(
 function buildProjectsWithThreadsResponseFromRows(
   deps: AppDeps,
   projectRows: ProjectResponseProjectFields[],
+  pageThreads?: ThreadWithPendingInteractionState[],
 ): ProjectWithThreadsResponse[] {
   const projects = buildProjectResponsesFromRows(deps, projectRows);
   const projectIds = projects.map((project) => project.id);
-  const threadRows = listThreadsWithPendingInteractionStateForProjects(
-    deps.db,
-    { archived: false, projectIds },
-  );
+  const threadRows =
+    pageThreads ??
+    listThreadsWithPendingInteractionStateForProjects(deps.db, {
+      archived: false,
+      projectIds,
+    });
   const threadResponses = toThreadListEntryResponses(deps, {
     threads: threadRows,
   });
@@ -260,7 +282,10 @@ function buildProjectsWithThreadsResponseFromRows(
   }));
 }
 
-function buildSidebarBootstrapResponse(deps: AppDeps) {
+function buildSidebarBootstrapResponse(
+  deps: AppDeps,
+  query: SidebarBootstrapQuery,
+) {
   const personalProject = getPersonalProject(deps.db);
   if (!personalProject) {
     throw new ApiError(
@@ -268,6 +293,39 @@ function buildSidebarBootstrapResponse(deps: AppDeps) {
       "internal_error",
       "Personal project is not initialized",
     );
+  }
+  const publicProjects = listPublicProjects(deps.db);
+  if (query.view === "compact") {
+    const { rows, nextCursor } = readSidebarThreadPage(deps, {
+      limit: query.limit,
+    });
+    const [personal, ...projects] = buildProjectsWithThreadsResponseFromRows(
+      deps,
+      [personalProject, ...publicProjects],
+      [...listPinnedSidebarThreads(deps.db), ...rows],
+    );
+    if (!personal) throw new Error("Personal project response was not built");
+    const attention =
+      query.attention === "ids"
+        ? listSidebarAttentionThreadIds(deps.db)
+        : undefined;
+    const summary =
+      attention === undefined ? getSidebarAttentionSummary(deps.db) : undefined;
+    return {
+      sections: listThreadSections(deps.db),
+      projects,
+      personalProject: personal,
+      page: {
+        nextCursor,
+        hasUnread:
+          attention === undefined
+            ? summary?.hasUnread === 1
+            : attention.unreadThreadIds.length > 0,
+        pendingCount:
+          attention?.pendingThreadIds.length ?? summary?.pendingCount ?? 0,
+        ...(attention === undefined ? {} : { attention }),
+      },
+    };
   }
   const personalProjectResponse = buildProjectsWithThreadsResponseFromRows(
     deps,
@@ -282,10 +340,7 @@ function buildSidebarBootstrapResponse(deps: AppDeps) {
   }
   return {
     sections: listThreadSections(deps.db),
-    projects: buildProjectsWithThreadsResponseFromRows(
-      deps,
-      listPublicProjects(deps.db),
-    ),
+    projects: buildProjectsWithThreadsResponseFromRows(deps, publicProjects),
     personalProject: personalProjectResponse,
   };
 }
@@ -357,7 +412,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
   });
   const routes = publicApiRoutes.projects;
   del(routes.deleteMachineEnvironmentVariable, async (context, payload) => {
-    if (getGateAuthKind(context) === "machine")
+    if (isMachineRequest(context))
       throw new ApiError(
         403,
         "forbidden",
@@ -372,7 +427,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
   });
 
   post(routes.setMachineEnvironmentVariable, async (context, payload) => {
-    if (getGateAuthKind(context) === "machine")
+    if (isMachineRequest(context))
       throw new ApiError(
         403,
         "forbidden",
@@ -392,7 +447,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
   });
 
   put(routes.replaceMachineEnvironment, async (context, payload) => {
-    if (getGateAuthKind(context) === "machine")
+    if (isMachineRequest(context))
       throw new ApiError(
         403,
         "forbidden",
@@ -434,8 +489,8 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
     );
   });
 
-  get(routes.sidebarBootstrap, (context) =>
-    context.json(buildSidebarBootstrapResponse(deps)),
+  get(routes.sidebarBootstrap, (context, query) =>
+    context.json(buildSidebarBootstrapResponse(deps, query)),
   );
 
   post(routes.create, async (context, payload) => {
@@ -484,6 +539,22 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
     const projectId = context.req.param("id");
     requirePublicProject(deps.db, projectId);
     return context.json(getProjectExecutionDefaults(deps.db, { projectId }));
+  });
+
+  get(routes.newThreadExecution, async (context, query) => {
+    const projectId = context.req.param("id");
+    requirePublicProject(deps.db, projectId);
+    const { parentThreadId, ...rest } = query;
+    return context.json(
+      await resolveNewThreadExecution(deps, {
+        ...rest,
+        parentThread:
+          parentThreadId === undefined
+            ? null
+            : requirePublicThread(deps.db, parentThreadId),
+        projectId,
+      }),
+    );
   });
 
   get(routes.promptHistory, (context, query) => {
@@ -547,7 +618,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
     }
     beginProjectDeletion(deps, { projectId: id });
     requestProjectDeletionAdvance(deps, { projectId: id });
-    return context.json({ ok: true });
+    return context.json(operationInProgress());
   });
 
   post(routes.createSource, async (context, payload) => {
@@ -667,7 +738,78 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
     if (!deleted) {
       throw new ApiError(404, "invalid_request", "Project source not found");
     }
-    return context.json({ ok: true });
+    return context.json(operationComplete());
+  });
+
+  get(routes.listSourceFolders, (context) => {
+    const projectId = context.req.param("id");
+    requirePublicStandardProject(deps.db, projectId);
+    const source = requireProjectSource(deps, {
+      projectId,
+      sourceId: context.req.param("sourceId"),
+    });
+    return context.json(listProjectSourceFolders(deps.db, source.id));
+  });
+
+  post(routes.addSourceFolder, async (context, payload) => {
+    const projectId = context.req.param("id");
+    requirePublicStandardProject(deps.db, projectId);
+    const source = requireProjectSource(deps, {
+      projectId,
+      sourceId: context.req.param("sourceId"),
+    });
+    assertUsableHostId(deps, { hostId: source.hostId });
+    assertPathMatchesHostPlatform(deps, {
+      hostId: source.hostId,
+      path: payload.path,
+    });
+    return context.json(
+      await addProjectSourceFolder(deps, { path: payload.path, source }),
+      201,
+    );
+  });
+
+  patch(routes.updateSourceFolder, async (context, payload) => {
+    const projectId = context.req.param("id");
+    requirePublicStandardProject(deps.db, projectId);
+    const source = requireProjectSource(deps, {
+      projectId,
+      sourceId: context.req.param("sourceId"),
+    });
+    assertUsableHostId(deps, { hostId: source.hostId });
+    assertPathMatchesHostPlatform(deps, {
+      hostId: source.hostId,
+      path: payload.path,
+    });
+    return context.json(
+      await updateProjectSourceFolder(deps, {
+        folderId: context.req.param("folderId"),
+        path: payload.path,
+        source,
+      }),
+    );
+  });
+
+  del(routes.removeSourceFolder, (context) => {
+    const projectId = context.req.param("id");
+    requirePublicStandardProject(deps.db, projectId);
+    const source = requireProjectSource(deps, {
+      projectId,
+      sourceId: context.req.param("sourceId"),
+    });
+    const deleted = deleteProjectSourceFolder(deps.db, deps.hub, {
+      projectId,
+      projectSourceId: source.id,
+      folderId: context.req.param("folderId"),
+    });
+    if (!deleted) {
+      throw new ApiError(
+        404,
+        "invalid_request",
+        "Project source folder not found",
+      );
+    }
+    return context.json(operationComplete());
   });
 
   get(routes.files, async (context, query) => {
@@ -703,8 +845,6 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
     const projectId = context.req.param("id");
     requirePublicProject(deps.db, projectId);
 
-    const limit = parseFileListLimit(query.limit);
-
     const target = resolveProjectWorkspaceTarget(deps, {
       projectId,
       environmentId: query.environmentId,
@@ -714,23 +854,28 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
       includeFiles: query.includeFiles,
       includeDirectories: query.includeDirectories,
     });
-    const result = await callHostRetryableOnlineRpc(deps, {
-      hostId: target.hostId,
-      signal: context.req.raw.signal,
-      timeoutMs: COMMAND_TIMEOUT_MS,
-      command: {
-        type: "host.list_paths",
-        path: target.path,
-        ...(query.query ? { query: query.query } : {}),
-        limit,
-        includeFiles: inclusion.includeFiles,
+    const environment =
+      query.environmentId === undefined
+        ? null
+        : getEnvironment(deps.db, query.environmentId);
+    return context.json(
+      await searchWorkspaceFolderPaths(deps, {
+        folders: query.folders ?? "all",
+        extraFolders: listEnvironmentExtraFolderPaths(deps.db, {
+          additionalPaths: environment?.additionalPaths ?? [],
+          hostId: target.hostId,
+          mainPath: target.path,
+          projectId,
+        }),
+        hostId: target.hostId,
         includeDirectories: inclusion.includeDirectories,
-        includeHidden: WORKSPACE_PATH_LIST_INCLUDE_HIDDEN,
-        respectGitIgnore: true,
-        excludeNames: [...DEFAULT_PATH_LIST_EXCLUDE_NAMES],
-      },
-    });
-    return context.json({ paths: result.paths, truncated: result.truncated });
+        includeFiles: inclusion.includeFiles,
+        limit: parseFileListLimit(query.limit),
+        mainPath: target.path,
+        query: query.query,
+        signal: context.req.raw.signal,
+      }),
+    );
   });
 
   get(routes.commands, async (context, query) => {
@@ -751,8 +896,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
       if (!providerHasNativeRootSurface(registration)) {
         return { commands: [] };
       }
-      return scanProviderNativeRoots(deps, {
-        type: "host.list_commands",
+      return listProviderNativeCommands(deps, {
         registration,
         hostId: workspace.hostId,
         cwd: workspace.cwd,
@@ -773,6 +917,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
             hostId: workspace.hostId,
             workspacePath: workspace.cwd,
             includeAgentInstructions: false,
+            folderPaths: [],
           });
     const [result, liveCommands, workspaceSkills] = await Promise.all([
       listProviderCommands(),
@@ -804,7 +949,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
     environmentId: string | null,
   ) => {
     requirePublicProject(deps.db, projectId);
-    return resolveProjectCommandWorkspace(deps, {
+    return resolveProjectSkillWorkspace(deps, {
       projectId,
       environmentId: environmentId ?? undefined,
     });
@@ -884,16 +1029,16 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
     });
     const branchQuery = normalizeBranchQuery(query.query);
     const selectedBranch = normalizeBranchQuery(query.selectedBranch);
-    const inspectionPromise = callHostRetryableOnlineRpc(deps, {
-      hostId: source.hostId,
-      timeoutMs: COMMAND_TIMEOUT_MS,
-      command: {
-        type: "host.inspect_git_source",
-        path: source.path,
-        remoteRefresh,
-      },
-    });
-    const readBranchOptions = () =>
+    const [inspection, branchOptions] = await Promise.all([
+      callHostRetryableOnlineRpc(deps, {
+        hostId: source.hostId,
+        timeoutMs: COMMAND_TIMEOUT_MS,
+        command: {
+          type: "host.inspect_git_source",
+          path: source.path,
+          remoteRefresh,
+        },
+      }),
       callHostRetryableOnlineRpc(deps, {
         hostId: source.hostId,
         timeoutMs: COMMAND_TIMEOUT_MS,
@@ -903,22 +1048,11 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
           ...(branchQuery ? { query: branchQuery } : {}),
           ...(selectedBranch ? { selectedBranch } : {}),
           limit: parseBranchListLimit(query.limit),
-          remoteRefresh: "none",
+          remoteRefresh,
         },
-      });
-    const branchOptionsPromise =
-      remoteRefresh === "background"
-        ? readBranchOptions()
-        : inspectionPromise.then(readBranchOptions);
-    const [inspection, branchOptions] = await Promise.all([
-      inspectionPromise,
-      branchOptionsPromise,
+      }),
     ]);
-    const result = { ...inspection, ...branchOptions };
-    return {
-      ...result,
-      defaultWorktreeBaseBranch: resolveDefaultWorktreeBaseBranch(result),
-    };
+    return { ...inspection, ...branchOptions };
   };
 
   get(routes.branches, async (context, query) =>
@@ -934,7 +1068,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
 
   post(routes.uploadAttachment, async (context) => {
     requirePublicProject(deps.db, context.req.param("id"));
-    const formData = await context.req.formData();
+    const formData = await readMultipartFormData(context.req);
     const fields = [...formData.keys()];
     if (fields.length === 0) {
       throw new ApiError(400, "invalid_request", "Attachment file is required");
@@ -979,7 +1113,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
       targetProjectId,
       payload.paths,
     );
-    return context.json({ ok: true as const });
+    return context.json(operationComplete());
   });
 
   get(routes.attachmentContent, async (context, query) => {

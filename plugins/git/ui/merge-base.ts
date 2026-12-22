@@ -6,7 +6,11 @@ import {
   useSyncExternalStore,
 } from "react";
 import { toast } from "sonner";
-import { useGitBranches, useSetMergeBase } from "./queries.js";
+import {
+  useFetchRemoteBranches,
+  useGitBranches,
+  useSetMergeBase,
+} from "./queries.js";
 import type { GitBranchRefClassification } from "@bb/domain";
 import type { WorkspaceStatus } from "../contract.js";
 
@@ -59,17 +63,17 @@ function showNotReadyToast(
       return;
     case "ready":
       toast.warning(MERGE_BASE_FAILURE_TITLE, {
-        description: "Workspace is unavailable.",
+        description: "Environment is unavailable.",
       });
       return;
     case "error":
       toast.error(MERGE_BASE_FAILURE_TITLE, {
-        description: "Workspace setup failed.",
+        description: "Environment setup failed.",
       });
       return;
     case "destroyed":
       toast.warning(MERGE_BASE_FAILURE_TITLE, {
-        description: "Workspace no longer exists.",
+        description: "Environment no longer exists.",
       });
       return;
   }
@@ -97,7 +101,11 @@ export function useMergeBase(
   const override = useOverride(environmentId);
   const statusBranch = status?.mergeBase?.mergeBaseBranch;
   useEffect(() => {
-    if (environmentId !== null && override !== undefined && override === statusBranch) {
+    if (
+      environmentId !== null &&
+      override !== undefined &&
+      override === statusBranch
+    ) {
       setOverride(environmentId, null);
     }
   }, [environmentId, override, statusBranch]);
@@ -121,7 +129,11 @@ export function useMergeBase(
   const selectedBranchRef = branches.data?.selectedBranch ?? null;
   const localOptions = useMemo(
     () =>
-      prependSelectedBranch(branches.data?.branches, selectedBranchRef, "local"),
+      prependSelectedBranch(
+        branches.data?.branches,
+        selectedBranchRef,
+        "local",
+      ),
     [branches.data?.branches, selectedBranchRef],
   );
   const remoteOptions = useMemo(
@@ -157,9 +169,17 @@ export function useMergeBase(
     },
     [environmentId, mutate],
   );
-  const onPickerOpenChange = useCallback((open: boolean) => {
-    if (open) setPickerRequested(true);
-  }, []);
+  const { mutate: fetchRemoteBranches } = useFetchRemoteBranches();
+  const onPickerOpenChange = useCallback(
+    (open: boolean) => {
+      if (!open) return;
+      setPickerRequested(true);
+      if (environmentId !== null) {
+        void fetchRemoteBranches({ environmentId }).catch(() => undefined);
+      }
+    },
+    [environmentId, fetchRemoteBranches],
+  );
   return {
     effectiveMergeBaseBranch,
     showMergeBase: Boolean(effectiveMergeBaseBranch) && !isOnDefaultBranch,

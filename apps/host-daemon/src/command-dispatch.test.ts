@@ -111,6 +111,7 @@ function createWorkspace(workspacePath = WORKSPACE_PATH): HostWorkspace {
     path: workspacePath,
     isGitRepo: false,
     isWorktree: false,
+    gitCommonDir: null,
     getDefaultBranch: unexpectedWorkspaceCall,
     getCurrentBranch: unexpectedWorkspaceCall,
     getHeadSha: unexpectedWorkspaceCall,
@@ -143,7 +144,7 @@ function createRuntime(): FakeDispatchRuntime {
       hostedThreadIds.add(args.threadId);
       return { providerThreadId: "provider-thread-1" };
     }),
-    runTurn: vi.fn(async () => undefined),
+    runTurn: vi.fn(async () => ({ status: "started" as const })),
     steerTurn: vi.fn(async () => ({ status: "steered" as const })),
     stopThread: vi.fn(async (args: { threadId: string }) => {
       activeTurnsByThreadId.delete(args.threadId);
@@ -151,6 +152,7 @@ function createRuntime(): FakeDispatchRuntime {
       return { providerCheckpointId: null };
     }),
     clearThreadGoal: vi.fn(async () => ({ cleared: true })),
+    stopBackgroundTask: vi.fn(async () => ({ stopped: true })),
     renameThread: vi.fn(async () => undefined),
     archiveThread: vi.fn(async () => undefined),
     unarchiveThread: vi.fn(async () => undefined),
@@ -169,6 +171,7 @@ function createRuntime(): FakeDispatchRuntime {
     }),
     listRunningProviders: vi.fn(() => ["fake"]),
     getActiveTurnId: (threadId) => activeTurnsByThreadId.get(threadId) ?? null,
+    getActiveTurnRequestIds: () => [],
     waitForActiveTurn: vi.fn(
       async (threadId: string) => activeTurnsByThreadId.get(threadId) ?? null,
     ),
@@ -180,6 +183,10 @@ function createRuntime(): FakeDispatchRuntime {
     hasThread: (threadId) => hostedThreadIds.has(threadId),
     getLiveThreadIds: vi.fn(() => [...activeTurnsByThreadId.keys()]),
     hasOpenBackgroundWork: () => false,
+    reconfigureSkillRoots: vi.fn(async () => ({
+      appliedToEveryProvider: false,
+    })),
+    listOpenBackgroundWork: () => [],
     shutdown: vi.fn(async () => undefined),
     setActiveTurn: (threadId, turnId) => {
       hostedThreadIds.add(threadId);
@@ -220,8 +227,11 @@ function createTurnSubmitCommand(
       projectId: "proj_1",
       providerId: "codex",
       providerThreadId: "provider-thread-1",
+      providerThreadPrompted: true,
       instructions: "Be concise.",
+      additionalWorkspaceFolders: [],
       dynamicTools: [],
+      mcpServers: [],
       contributedEnv: [],
       injectedSkillSources: [],
       instructionMode: "append",
@@ -321,7 +331,9 @@ function createInstallationGatedThreadStart(
       permissionEscalation: null,
     },
     instructions: "Be concise.",
+    additionalWorkspaceFolders: [],
     dynamicTools: [],
+    mcpServers: [],
     contributedEnv: [],
     injectedSkillSources: [],
     instructionMode: "append",
@@ -356,6 +368,7 @@ async function runSuccessfulClaudeCodeUpdateVerification(args: {
   const result = await dispatchOnlineRpcCommand(
     {
       type: "provider.installation.run",
+      contributedEnv: [],
       bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
       providerId: "claude-code",
       action: "update",
@@ -424,6 +437,7 @@ describe("dispatchCommand", () => {
       const result = await dispatchOnlineRpcCommand(
         {
           type: "provider.list_commands",
+          contributedEnv: [],
           providerId: "pi",
           bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
           cwd,
@@ -460,7 +474,11 @@ describe("dispatchCommand", () => {
     );
 
     const result = await dispatchCommand(
-      createTurnSubmitCommand({ mode: "auto", expectedTurnId: null }),
+      createTurnSubmitCommand({
+        mode: "auto",
+        expectedTurnId: null,
+        interrupt: true,
+      }),
       {
         dataDir: "/tmp/bb-data",
         logger: silentLogger,
@@ -504,6 +522,7 @@ describe("dispatchCommand", () => {
       createTurnSubmitCommand({
         mode: "auto",
         expectedTurnId: "turn-old",
+        interrupt: true,
       }),
       {
         dataDir: "/tmp/bb-data",
@@ -538,7 +557,11 @@ describe("dispatchCommand", () => {
     runtime.setIdle("thread-1");
 
     const result = await dispatchCommand(
-      createTurnSubmitCommand({ mode: "auto", expectedTurnId: null }),
+      createTurnSubmitCommand({
+        mode: "auto",
+        expectedTurnId: null,
+        interrupt: true,
+      }),
       {
         dataDir: "/tmp/bb-data",
         logger: silentLogger,
@@ -573,7 +596,11 @@ describe("dispatchCommand", () => {
 
     await expect(
       dispatchCommand(
-        createTurnSubmitCommand({ mode: "auto", expectedTurnId: null }),
+        createTurnSubmitCommand({
+          mode: "auto",
+          expectedTurnId: null,
+          interrupt: true,
+        }),
         {
           dataDir: "/tmp/bb-data",
           logger: silentLogger,
@@ -609,6 +636,7 @@ describe("dispatchCommand", () => {
     const flush = vi.fn(async () => flushDeferred.promise);
     const command: CommandOf<"thread.stop"> = {
       type: "thread.stop",
+      aimedAt: null,
       intent: "interrupt",
       environmentId: "env-1",
       threadId: "thread-1",
@@ -796,8 +824,11 @@ describe("dispatchCommand", () => {
         projectId: "proj-1",
         providerId: "codex",
         providerThreadId: "provider-thread-1",
+        providerThreadPrompted: true,
         instructions: "Be concise.",
+        additionalWorkspaceFolders: [],
         dynamicTools: [],
+        mcpServers: [],
         contributedEnv: [],
         injectedSkillSources: [],
         instructionMode: "append",
@@ -873,8 +904,11 @@ describe("dispatchCommand", () => {
         projectId: "proj_1",
         providerId: "codex",
         providerThreadId: "provider-thread-1",
+        providerThreadPrompted: true,
         instructions: "Be concise.",
+        additionalWorkspaceFolders: [],
         dynamicTools: [],
+        mcpServers: [],
         contributedEnv: [],
         injectedSkillSources: [],
         instructionMode: "append",
@@ -939,6 +973,7 @@ describe("dispatchCommand", () => {
 
     const command: CommandOf<"thread.stop"> = {
       type: "thread.stop",
+      aimedAt: null,
       intent: "interrupt",
       environmentId: "env-new",
       threadId: "thread-1",
@@ -993,6 +1028,7 @@ describe("dispatchCommand", () => {
     await dispatchCommand(
       {
         type: "thread.stop",
+        aimedAt: null,
         intent: "release",
         environmentId: "env-release",
         threadId: "thread-1",
@@ -1006,6 +1042,7 @@ describe("dispatchCommand", () => {
     await dispatchCommand(
       {
         type: "thread.stop",
+        aimedAt: null,
         intent: "interrupt",
         environmentId: "env-release",
         threadId: "thread-1",
@@ -1044,6 +1081,7 @@ describe("dispatchCommand", () => {
     const result = await dispatchCommand(
       {
         type: "thread.stop",
+        aimedAt: null,
         intent: "release",
         environmentId: "env-release-race",
         threadId: "thread-1",
@@ -1061,6 +1099,7 @@ describe("dispatchCommand", () => {
     const interrupted = await dispatchCommand(
       {
         type: "thread.stop",
+        aimedAt: null,
         intent: "interrupt",
         environmentId: "env-release-race",
         threadId: "thread-1",
@@ -1080,6 +1119,7 @@ describe("dispatchCommand", () => {
     });
     const command: CommandOf<"thread.stop"> = {
       type: "thread.stop",
+      aimedAt: null,
       intent: "interrupt",
       environmentId: "env-missing-runtime",
       threadId: "thread-1",
@@ -1265,8 +1305,11 @@ describe("dispatchCommand", () => {
         projectId: "proj_1",
         providerId: "codex",
         providerThreadId: "provider-thread-1",
+        providerThreadPrompted: true,
         instructions: "Be concise.",
+        additionalWorkspaceFolders: [],
         dynamicTools: [],
+        mcpServers: [],
         contributedEnv: [],
         injectedSkillSources: [],
         instructionMode: "append",
@@ -1359,7 +1402,9 @@ describe("dispatchCommand", () => {
         permissionEscalation: null,
       },
       instructions: "Be concise.",
+      additionalWorkspaceFolders: [],
       dynamicTools: [],
+      mcpServers: [],
       contributedEnv: [],
       injectedSkillSources: [],
       instructionMode: "append",
@@ -1438,7 +1483,9 @@ describe("dispatchCommand", () => {
         permissionEscalation: null,
       },
       instructions: "Be concise.",
+      additionalWorkspaceFolders: [],
       dynamicTools: [],
+      mcpServers: [],
       contributedEnv: [],
       injectedSkillSources: [],
       instructionMode: "append",
@@ -1505,7 +1552,9 @@ describe("dispatchCommand", () => {
         permissionEscalation: null,
       },
       instructions: "Be concise.",
+      additionalWorkspaceFolders: [],
       dynamicTools: [],
+      mcpServers: [],
       contributedEnv: [],
       injectedSkillSources: [],
       instructionMode: "append",
@@ -1710,7 +1759,9 @@ describe("dispatchCommand", () => {
       retainThroughProviderCheckpoint: "turn-before-edit",
       options: start.options,
       instructions: start.instructions,
+      additionalWorkspaceFolders: [],
       dynamicTools: start.dynamicTools,
+      mcpServers: start.mcpServers,
       contributedEnv: [],
       injectedSkillSources: start.injectedSkillSources,
       instructionMode: start.instructionMode,
@@ -1923,6 +1974,7 @@ describe("dispatchCommand", () => {
     );
     const command: CommandOf<"provider.installation.run"> = {
       type: "provider.installation.run",
+      contributedEnv: [],
       bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
       providerId: "codex",
       action: "update",
@@ -2027,6 +2079,7 @@ describe("dispatchCommand", () => {
       const result = await dispatchOnlineRpcCommand(
         {
           type: "provider.installation.run",
+          contributedEnv: [],
           bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
           providerId: testCase.provider,
           action: testCase.action,
@@ -2089,6 +2142,7 @@ describe("dispatchCommand", () => {
     const result = await dispatchOnlineRpcCommand(
       {
         type: "provider.installation.run",
+        contributedEnv: [],
         bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
         providerId: "claude-code",
         action: "update",
@@ -2176,6 +2230,7 @@ describe("dispatchCommand", () => {
     const result = await dispatchOnlineRpcCommand(
       {
         type: "provider.installation.run",
+        contributedEnv: [],
         bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
         providerId: "claude-code",
         action: "update",
@@ -2289,7 +2344,9 @@ describe("dispatchCommand", () => {
         permissionEscalation: null,
       },
       instructions: "Be concise.",
+      additionalWorkspaceFolders: [],
       dynamicTools: [],
+      mcpServers: [],
       contributedEnv: [],
       injectedSkillSources: [fixture.source],
       instructionMode: "append",
@@ -2370,8 +2427,11 @@ describe("dispatchCommand", () => {
         projectId: "proj_1",
         providerId: "codex",
         providerThreadId: "provider-thread-1",
+        providerThreadPrompted: true,
         instructions: "Be concise.",
+        additionalWorkspaceFolders: [],
         dynamicTools: [],
+        mcpServers: [],
         contributedEnv: [],
         injectedSkillSources: [fixture.source],
         instructionMode: "append",
@@ -2435,6 +2495,15 @@ describe("dispatchCommand", () => {
           providerId: "pi",
           bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
           cwd: "/tmp/workspace",
+          contributedEnv: [
+            {
+              name: "BB_PI_BRIDGE_COMMAND",
+              value: "/opt/pi/bin/pi",
+              source: { plugin: "managed-pi" },
+              reason: "plugin ships Pi",
+              recordValue: false,
+            },
+          ],
         },
         options,
         new AbortController().signal,
@@ -2456,6 +2525,15 @@ describe("dispatchCommand", () => {
       providerId: "pi",
       cwd: "/tmp/workspace",
       bridgeLaunch: dispatchTestRuntimeBridgeLaunch(options.dataDir),
+      contributedEnv: [
+        {
+          name: "BB_PI_BRIDGE_COMMAND",
+          value: "/opt/pi/bin/pi",
+          source: { plugin: "managed-pi" },
+          reason: "plugin ships Pi",
+          recordValue: false,
+        },
+      ],
     });
     expect(providerUsage).toHaveBeenCalledWith({
       providerId: "pi",

@@ -5,7 +5,7 @@ description: "Read an environment's git status, changed files, diffs and branche
 
 # Git
 
-The plugin runs git in the environment's workspace on its machine. The Diff
+The plugin runs git in the environment's folder on its machine. The Diff
 tab, the composer's changed-files segment and the Info tab read from it.
 
 ```sh
@@ -18,6 +18,13 @@ bb git patch <environment-id> --target <target> --path <path>... [--json]
 bb git viewed list|mark|unmark|clear <environment-id> --target <target> ...
 ```
 
+- `bb git branches` lists the refs already in the repository and starts a
+  background fetch of `origin`, or of the only remote when there is no
+  `origin` (at most once every 30 seconds per repository), so newly fetched
+  remote branches show up on a later call. Branches on other remotes refresh
+  only when you fetch them yourself. The
+  branch pickers start the same fetch when they open, through the
+  `fetchRemoteBranches` RPC; the `branches` RPC itself never fetches.
 - `<target>` is `uncommitted`, `branch_committed`, `all` or `commit`.
   Branch targets take `--merge-base-branch`; `commit` takes `--sha`. `file`
   takes `--merge-base-ref <sha>` for branch targets instead.
@@ -37,7 +44,8 @@ bb git viewed list|mark|unmark|clear <environment-id> --target <target> ...
   `--revision`; `viewed list --path` takes up to 500 paths. Mutations print
   `{ "ok": true }` with `--json`.
 - The old `bb environment status|diff|diff-files|diff-file|diff-patch|branches|diff-viewed`
-  commands still run and print the `bb git` command that replaced them.
+  commands still run and print the `bb git` command that replaced them. So do
+  the deprecated `bb thread show --work-status|--git-diff` flags.
 
 `showGitChanges` (default true) shows the composer's changed-files segment;
 turn it off with `bb plugin config bb--git set showGitChanges false`.
@@ -45,7 +53,7 @@ turn it off with `bb plugin config bb--git set showGitChanges false`.
 turn it on with `bb plugin config bb--git set showCommitButton true`.
 
 Other plugins read the same data through RPC. `status` is a keyed read: pass
-environment ids and get one row per id, refreshed after the workspace's files
+environment ids and get one row per id, refreshed after the folder's files
 or refs change.
 
 ```ts
@@ -59,4 +67,4 @@ experimental_useRpcKeyedQuery({
 
 `bb plugin rpc inspect bb--git` prints the input and output schemas.
 
-Branch targets resolve the requested ref first, then fall back to `origin/<branch>`. If no merge base with HEAD resolves, diff reads report an error instead of an empty diff.
+A short branch name resolves to `origin/<branch>` when the local branch only trails it, and to the local branch otherwise. Pass `refs/heads/<branch>` to always use the local branch. If no merge base with HEAD resolves, diff reads report an error instead of an empty diff.

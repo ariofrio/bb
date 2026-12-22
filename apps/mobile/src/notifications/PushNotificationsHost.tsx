@@ -1,5 +1,5 @@
 import * as Notifications from "expo-notifications";
-import { getThreadRoutePath } from "@bb/client-core";
+import { getThreadLocationPath } from "@bb/client-core";
 import { useRouter } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AppState, type AppStateStatus } from "react-native";
@@ -9,6 +9,7 @@ import {
   useRealtimeConnectionState,
 } from "@/app-shell";
 import {
+  isDismissalPushData,
   parsePushNotificationData,
   resolvePushTargetProfile,
   isPushRegistrationAllowed,
@@ -46,9 +47,9 @@ export function PushNotificationsHost() {
 
   useEffect(() => {
     Notifications.setNotificationHandler({
-      handleNotification: async () => ({
+      handleNotification: async (notification) => ({
         shouldShowBanner: false,
-        shouldShowList: true,
+        shouldShowList: !isDismissalPushData(notification.request.content.data),
         shouldPlaySound: false,
         shouldSetBadge: false,
       }),
@@ -84,13 +85,12 @@ export function PushNotificationsHost() {
       router.push(
         webViewShellHref({
           profileId: profile.id,
-          path:
-            target.projectId === null
-              ? `/threads/${target.threadId}`
-              : getThreadRoutePath({
-                  projectId: target.projectId,
-                  threadId: target.threadId,
-                }),
+          path: getThreadLocationPath({
+            threadId: target.threadId,
+            ...(target.projectId === null
+              ? {}
+              : { projectId: target.projectId }),
+          }),
         }),
       );
     },

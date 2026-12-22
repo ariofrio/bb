@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
   definePluginApp,
-  experimental_useExperiment,
   useBbNavigate,
   useBbContext,
   useRealtime,
@@ -10,24 +9,25 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import {
   CLIENT_NOTIFICATION_CHANNEL,
+  CLIENT_NOTIFICATION_DISMISS_CHANNEL,
+  clientNotificationSchema,
   type pushNotificationsRpcContract,
 } from "./contract.js";
 import {
   clientChannel,
   createClientDelivery,
+  createPresenceReporter,
   notificationPermission,
+  presenceChannel,
 } from "./client.js";
 import { notificationsThreadAction } from "./notificationsAction.js";
 
 function NotificationDelivery() {
   const navigate = useBbNavigate();
+  const rpc = useRpc<typeof pushNotificationsRpcContract>();
   const { values } = useSettings();
   const { threadId } = useBbContext();
-  const skipFocused = experimental_useExperiment(
-    "skipFocusedThreadNotifications",
-  );
-  const focusedThreadId = skipFocused ? threadId : null;
-  const currentThreadId = useRef(focusedThreadId);
+  const currentThreadId = useRef(threadId);
   const delivery = useRef<ReturnType<typeof createClientDelivery> | null>(null);
   useEffect(() => {
     const next = createClientDelivery(
@@ -41,13 +41,44 @@ function NotificationDelivery() {
     };
   }, [navigate]);
   useEffect(() => {
-    currentThreadId.current = focusedThreadId;
+    currentThreadId.current = threadId;
     delivery.current?.syncFocus();
-  }, [focusedThreadId]);
+  }, [threadId]);
+  useEffect(
+    () =>
+      createPresenceReporter(() => {
+        const channel = presenceChannel();
+        if (channel !== "mobile" && notificationPermission() !== "granted") {
+          return;
+        }
+        void rpc.call("presence.touch", { channel }).catch(() => undefined);
+      }),
+    [rpc],
+  );
   useRealtime(CLIENT_NOTIFICATION_CHANNEL, (payload) => {
     const channel = clientChannel();
     const enabled = channel !== null && values?.[`${channel}Enabled`] === true;
-    void delivery.current?.deliver(payload, enabled).catch(() => undefined);
+    const current = delivery.current;
+    if (current === null) return;
+    const parsed = clientNotificationSchema.safeParse(payload);
+    void current
+      .deliver(payload, enabled)
+      .then(() => {
+        if (
+          !enabled ||
+          channel === null ||
+          !parsed.success ||
+          !parsed.data.channels.includes(channel) ||
+          notificationPermission() !== "granted"
+        ) {
+          return;
+        }
+        return rpc.call("notifications.received", { id: parsed.data.id });
+      })
+      .catch(() => undefined);
+  });
+  useRealtime(CLIENT_NOTIFICATION_DISMISS_CHANNEL, (payload) => {
+    delivery.current?.dismiss(payload);
   });
   return null;
 }

@@ -213,6 +213,7 @@ interface NodeSurface {
 }
 
 type ExpectedBbSdkKey =
+  | "experimental_access"
   | "experimental_desktopBrowsers"
   | "experimental_promptHistory"
   | "experimental_server"
@@ -236,9 +237,8 @@ type ExpectedRealtimeKey = "subscribe";
 
 type ExpectedEnvironmentsKey =
   | "experimental_cleanup"
-  | "experimental_clearDiffViewed"
-  | "experimental_diffViewed"
-  | "experimental_markDiffViewed"
+  | "experimental_create"
+  | "experimental_repos"
   | "archiveThreads"
   | "commit"
   | "delete"
@@ -272,6 +272,8 @@ type ExpectedHostsKey =
   | "experimental_discoverRepos"
   | "get"
   | "installProviderCli"
+  | "experimental_startProviderCliInstall"
+  | "experimental_providerCliInstallJobs"
   | "list"
   | "experimental_listProviders"
   | "pathsExist"
@@ -317,7 +319,12 @@ type ExpectedPluginCatalogKey =
   | "startInstall"
   | "status";
 
-type ExpectedPluginMarketplacesKey = "add" | "list" | "refresh" | "remove";
+type ExpectedPluginMarketplacesKey =
+  | "add"
+  | "list"
+  | "refresh"
+  | "remove"
+  | "setEnabled";
 
 type ExpectedPluginInstallJobsKey = "cancel" | "get" | "list";
 
@@ -338,6 +345,7 @@ type ExpectedProjectsKey =
   | "files"
   | "get"
   | "list"
+  | "newThreadExecution"
   | "paths"
   | "promptHistory"
   | "reorder"
@@ -345,7 +353,12 @@ type ExpectedProjectsKey =
   | "sources"
   | "update";
 
-type ExpectedProjectSourcesKey = "add" | "delete" | "update";
+type ExpectedProjectSourcesKey =
+  | "add"
+  | "delete"
+  | "experimental_folders"
+  | "update";
+type ExpectedProjectSourceFoldersKey = "add" | "list" | "remove" | "update";
 type ExpectedProjectAttachmentsKey = "copy" | "read" | "upload";
 
 type ExpectedProvidersKey = "catalog" | "list" | "models" | "setEnabled";
@@ -353,6 +366,7 @@ type ExpectedProvidersKey = "catalog" | "list" | "models" | "setEnabled";
 type ExpectedStatusKey = "get";
 
 type ExpectedSystemKey =
+  | "quitStatus"
   | "acknowledgeAppUpdate"
   | "mobileAppDownloads"
   | "mobileAppReleases"
@@ -368,10 +382,13 @@ type ExpectedSystemKey =
   | "config"
   | "executionOptions"
   | "installCliSkills"
+  | "experimental_cancelScheduledAppUpdate"
+  | "experimental_setAppUpdateAuto"
   | "experimental_cliCommand"
   | "experimental_installCliCommand"
   | "experimental_recordTelemetryEvent"
   | "experimental_removeCliCommand"
+  | "experimental_scheduleAppUpdate"
   | "reloadConfig"
   | "setAiServiceSelection"
   | "testAiService"
@@ -395,7 +412,12 @@ type ExpectedThreadsKey =
   | "experimental_listDescendants"
   | "experimental_listCascade"
   | "experimental_listPluginMetadata"
+  | "experimental_headState"
+  | "experimental_backgroundTasks"
+  | "experimental_environments"
   | "experimental_regenerateTitle"
+  | "experimental_export"
+  | "experimental_import"
   | "getPluginMetadata"
   | "updatePluginMetadata"
   | "context"
@@ -429,6 +451,7 @@ type ExpectedThreadsKey =
   | "queuedMessages"
   | "reorderPinned"
   | "resolveMentions"
+  | "sidebarPage"
   | "restoreEnvironment"
   | "retry"
   | "search"
@@ -541,9 +564,18 @@ describe("SDK public type entrypoints", () => {
       scope: {
         kind: "thread";
         threadId: string;
-        environmentId: string;
+        hostId: string;
       };
     }>().not.toMatchTypeOf<RootTerminalCreateArgs>();
+    expectTypeOf<{
+      cols: number;
+      rows: number;
+      scope: {
+        kind: "thread";
+        threadId: string;
+        environmentId: string;
+      };
+    }>().toMatchTypeOf<RootTerminalCreateArgs>();
     expectTypeOf<{
       cols: number;
       rows: number;
@@ -585,6 +617,9 @@ describe("SDK public type entrypoints", () => {
     expectTypeOf<
       keyof RootBbSdk["projects"]["sources"]
     >().toEqualTypeOf<ExpectedProjectSourcesKey>();
+    expectTypeOf<
+      keyof RootBbSdk["projects"]["sources"]["experimental_folders"]
+    >().toEqualTypeOf<ExpectedProjectSourceFoldersKey>();
     expectTypeOf<
       keyof RootBbSdk["experimental_promptHistory"]
     >().toEqualTypeOf<ExpectedExperimentalPromptHistoryKey>();

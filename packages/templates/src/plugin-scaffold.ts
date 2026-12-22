@@ -64,16 +64,21 @@ const UNSCANNED_DIRECTORIES = new Set([
 ]);
 const MAX_SOURCE_SCAN_DEPTH = 12;
 
+type PluginSdkField = "dependencies" | "devDependencies";
+type PluginSdkRelocation = "none" | "moved" | "deduplicated";
+
 interface MigratePluginArgs {
   rootDir: string;
   sdkVersion: string;
+  sdkInDependencies: boolean;
   dryRun?: boolean;
 }
 
 export interface PluginPackageLayoutMigration {
   changed: boolean;
   pin: { from: string | null; to: string } | null;
-  movedFromDependencies: boolean;
+  sdkField: PluginSdkField;
+  sdkRelocation: PluginSdkRelocation;
   enginesFloor: { from: string | null; to: string } | null;
   removedPathMaps: string[];
   removedIncludes: string[];
@@ -90,8 +95,9 @@ interface RewrittenSdkImportFile {
 export async function migratePluginToPackageLayout(
   args: MigratePluginArgs,
 ): Promise<PluginPackageLayoutMigration> {
-  const { rootDir, sdkVersion, dryRun = false } = args;
+  const { rootDir, sdkVersion, sdkInDependencies, dryRun = false } = args;
   const manifestPlan = await planManifest(rootDir, sdkVersion, {
+    sdkInDependencies,
     raiseFloor: true,
     shimmedTypePins: "none",
   });
@@ -108,7 +114,8 @@ export async function migratePluginToPackageLayout(
       typesPlan.removedTypesDir ||
       importPlan.length > 0,
     pin: manifestPlan.pin,
-    movedFromDependencies: manifestPlan.movedFromDependencies,
+    sdkField: manifestPlan.sdkField,
+    sdkRelocation: manifestPlan.sdkRelocation,
     enginesFloor: manifestPlan.enginesFloor,
     removedPathMaps: tsconfigPlan.removedPathMaps,
     removedIncludes: tsconfigPlan.removedIncludes,
@@ -244,6 +251,7 @@ async function assertInsidePlugin(
 interface SetPluginSdkPinArgs {
   rootDir: string;
   sdkVersion: string;
+  sdkInDependencies: boolean;
   dryRun?: boolean;
 }
 
@@ -256,15 +264,17 @@ export interface ShimmedTypePinChange {
 
 interface PluginSdkPinChange {
   pin: { from: string | null; to: string } | null;
-  movedFromDependencies: boolean;
+  sdkField: PluginSdkField;
+  sdkRelocation: PluginSdkRelocation;
   shimmedTypePins: ShimmedTypePinChange[];
 }
 
 export async function setPluginSdkPin(
   args: SetPluginSdkPinArgs,
 ): Promise<PluginSdkPinChange | null> {
-  const { rootDir, sdkVersion, dryRun = false } = args;
+  const { rootDir, sdkVersion, sdkInDependencies, dryRun = false } = args;
   const plan = await planManifest(rootDir, sdkVersion, {
+    sdkInDependencies,
     raiseFloor: false,
     shimmedTypePins: "declared",
   });
@@ -274,14 +284,16 @@ export async function setPluginSdkPin(
   }
   return {
     pin: plan.pin,
-    movedFromDependencies: plan.movedFromDependencies,
+    sdkField: plan.sdkField,
+    sdkRelocation: plan.sdkRelocation,
     shimmedTypePins: plan.shimmedTypePins,
   };
 }
 
 interface ManifestPlan {
   pin: { from: string | null; to: string } | null;
-  movedFromDependencies: boolean;
+  sdkField: PluginSdkField;
+  sdkRelocation: PluginSdkRelocation;
   shimmedTypePins: ShimmedTypePinChange[];
   enginesFloor: { from: string | null; to: string } | null;
   text: string | null;
@@ -292,7 +304,11 @@ type ShimmedTypePinPolicy = "none" | "declared";
 async function planManifest(
   rootDir: string,
   sdkVersion: string,
-  options: { raiseFloor: boolean; shimmedTypePins: ShimmedTypePinPolicy },
+  options: {
+    sdkInDependencies: boolean;
+    raiseFloor: boolean;
+    shimmedTypePins: ShimmedTypePinPolicy;
+  },
 ): Promise<ManifestPlan> {
   const path = join(rootDir, "package.json");
   await statNoFollow(path, "package.json");
@@ -317,24 +333,42 @@ async function planManifest(
     throw new Error("package.json is not valid JSON");
   }
 
-  const declaredPin = readSdkPinFrom(manifest);
+  const sdkField: PluginSdkField = options.sdkInDependencies
+    ? "dependencies"
+    : "devDependencies";
+  const otherField: PluginSdkField = options.sdkInDependencies
+    ? "devDependencies"
+    : "dependencies";
+  const declared = asRecord(manifest[sdkField])["@get-bb/plugin-sdk"];
+  const otherDeclared = asRecord(manifest[otherField])["@get-bb/plugin-sdk"];
+  const sdkRelocation: PluginSdkRelocation =
+    typeof otherDeclared !== "string"
+      ? "none"
+      : typeof declared === "string"
+        ? "deduplicated"
+        : "moved";
+  const declaredVersion =
+    typeof declared === "string"
+      ? declared
+      : typeof otherDeclared === "string"
+        ? otherDeclared
+        : null;
   const pin =
-    declaredPin.version === sdkVersion
+    declaredVersion === sdkVersion
       ? null
-      : { from: declaredPin.version, to: sdkVersion };
-  const movedFromDependencies = declaredPin.inDependencies;
-  if (pin !== null || movedFromDependencies) {
-    if (movedFromDependencies) {
-      const deps = asRecord(manifest.dependencies);
+      : { from: declaredVersion, to: sdkVersion };
+  if (pin !== null || sdkRelocation !== "none") {
+    if (sdkRelocation !== "none") {
+      const deps = asRecord(manifest[otherField]);
       delete deps["@get-bb/plugin-sdk"];
       if (Object.keys(deps).length === 0) {
-        delete manifest.dependencies;
+        delete manifest[otherField];
       } else {
-        manifest.dependencies = deps;
+        manifest[otherField] = deps;
       }
     }
-    manifest.devDependencies = insertDependency(
-      asRecord(manifest.devDependencies),
+    manifest[sdkField] = insertDependency(
+      asRecord(manifest[sdkField]),
       "@get-bb/plugin-sdk",
       sdkVersion,
     );
@@ -358,13 +392,14 @@ async function planManifest(
 
   if (
     pin === null &&
-    !movedFromDependencies &&
+    sdkRelocation === "none" &&
     shimmedTypePins.length === 0 &&
     enginesFloor === null
   ) {
     return {
       pin: null,
-      movedFromDependencies: false,
+      sdkField,
+      sdkRelocation: "none",
       shimmedTypePins: [],
       enginesFloor: null,
       text: null,
@@ -372,7 +407,8 @@ async function planManifest(
   }
   return {
     pin,
-    movedFromDependencies,
+    sdkField,
+    sdkRelocation,
     shimmedTypePins,
     enginesFloor,
     text: reserialize(raw, manifest),
@@ -426,18 +462,12 @@ function applyShimmedTypePins(
   return changes;
 }
 
-function readSdkPinFrom(manifest: Record<string, unknown>): {
-  inDependencies: boolean;
-  version: string | null;
-} {
-  const inDependencies =
-    typeof asRecord(manifest.dependencies)["@get-bb/plugin-sdk"] === "string";
+function readSdkPinFrom(manifest: Record<string, unknown>): string | null {
   for (const field of ["devDependencies", "dependencies"] as const) {
     const declared = asRecord(manifest[field])["@get-bb/plugin-sdk"];
-    if (typeof declared === "string")
-      return { inDependencies, version: declared };
+    if (typeof declared === "string") return declared;
   }
-  return { inDependencies, version: null };
+  return null;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -607,7 +637,7 @@ async function pathExists(path: string): Promise<boolean> {
 
 async function readDeclaredSdkPin(rootDir: string): Promise<string | null> {
   const manifest = await readJsonFile(join(rootDir, "package.json"));
-  return manifest === null ? null : readSdkPinFrom(manifest).version;
+  return manifest === null ? null : readSdkPinFrom(manifest);
 }
 
 async function tsconfigMapsSdk(rootDir: string): Promise<boolean> {
@@ -1325,6 +1355,8 @@ git installs) so people installing your plugin never need npm.
 - \`bb.skills\` — skill roots; omitted here, so BB reads \`skills/\`. Each
   directory with a \`SKILL.md\` is one skill, named after the directory.
 - \`bb.name\` and \`bb.description\` — required human-facing identity.
+- \`keywords\` and \`bbMarketplace\` — the public marketplace listing; see
+  [Publish](#publish). BB ignores both when it loads the plugin.
 - \`bb.branding\` — required; declare \`icon\` as a BB icon name or a
   plugin-relative compact SVG, or declare \`logo.light\` (with optional
   \`logo.dark\`). Logo assets must be relative \`.svg\`, \`.png\`, or
@@ -1356,12 +1388,33 @@ same claim at length, shown in an Overview section under that paragraph.
 Rewrite the scaffold's copy for your plugin, and update it whenever
 \`bb.description\` changes, so the two never disagree.
 
-The submission to the public BB Community marketplace requires the file. Keep
-it under 4000 characters (aim for 700 to 1800) and use headings, paragraphs,
-emphasis, code, blockquotes, lists, thematic breaks, and absolute https links
-only — raw HTML, images, tables, footnotes, and task lists are rejected. Do
-not open with a \`#\` title or repeat \`bb.description\` verbatim; the page
-shows both directly above.
+The public marketplace reads this file from your release. Keep it under 4000
+characters (aim for 700 to 1800) and use headings, paragraphs, emphasis, code,
+blockquotes, lists, thematic breaks, and absolute https links only — raw HTML,
+images, tables, footnotes, and task lists are rejected. Do not open with a
+\`#\` title or repeat \`bb.description\` verbatim; the page shows both
+directly above.
+
+## Publish
+
+Listing on the public marketplace is self-service, and listings are not
+reviewed by BB:
+
+1. Set \`bbMarketplace.category\` in package.json to a marketplace category
+   (\`bb plugin publish --check\` lists them). It is optional but
+   recommended: without one, people browsing by category miss the plugin.
+   Optionally add
+   \`secondaryCategories\` (up to 3) and \`screenshots\` (up to 6 relative
+   PNG, JPEG, or WebP paths, at least 1200 px wide and at most 2 MiB each).
+   Other \`keywords\` become search tags.
+2. Run \`bb plugin publish --check\`. It checks everything the marketplace
+   checks and prints the exact next steps. It never pushes or publishes.
+3. GitHub: give the public repository the \`bb-plugin\` topic, then push a
+   release tag such as \`v0.1.0\` (the \`v\` is required). npm: keep
+   \`bb-plugin\` in \`keywords\` and run \`npm publish\`.
+
+The listing appears within about 30 minutes. To update it, release a new
+version the same way.
 
 ## Install
 
@@ -1438,6 +1491,7 @@ export async function scaffoldPlugin(args: ScaffoldPluginArgs): Promise<void> {
         name: packageName,
         version: "0.1.0",
         type: "module",
+        keywords: ["bb-plugin"],
         engines: {
           bb: enginesRange(bbVersion),
           bbPluginSdk: `>=${PLUGIN_SDK_VERSION}`,
@@ -1449,17 +1503,18 @@ export async function scaffoldPlugin(args: ScaffoldPluginArgs): Promise<void> {
           server: "./server.ts",
           app: "./app.tsx",
         },
+        bbMarketplace: {},
         dependencies: {
           ...PLUGIN_STARTER_DEPENDENCIES,
           zod: "^4.6.5",
         },
         devDependencies: {
           "@get-bb/plugin-sdk": PLUGIN_SDK_VERSION,
-          "@types/better-sqlite3": "^7.6.12",
+          "@types/better-sqlite3": "^9.6.0",
           "@types/node": "^22.0.0",
           "@types/react": "^19.0.0",
           "@types/react-dom": "^19.0.0",
-          "better-sqlite3": "^12.0.0",
+          "better-sqlite3": "^13.0.3",
           "cron-parser": "^5.5.0",
           hono: "^4.11.9",
           typescript: "^5.7.0",

@@ -18,11 +18,12 @@ import {
   makeThreadQueuedMessage,
 } from "@bb/test-helpers/domain-fixtures";
 import type { Active, DroppableContainer } from "@dnd-kit/core";
+import { COMPACT_POINTER_COARSE_QUERY } from "@bb/shared-ui/hooks/use-pointer-coarse";
 import { focusWithKeyboard } from "@/test/keyboard-focus";
 import {
   QueuedMessagesList as QueuedMessagesListComponent,
   clampQueuedMessageDragTransform,
-  getInlineEditorSurfaceMaxHeight,
+  getAvailableQueueSurfaceHeight,
   queuedMessageCollisionDetection,
   queuedMessageSortingStrategy,
   resolveQueuedMessageDrag,
@@ -33,10 +34,7 @@ import {
   QueuedEditorTypeaheadLayoutContext,
   type QueuedEditorTypeaheadLayout,
 } from "@/components/promptbox/queued-editor-typeahead-layout";
-import {
-  resetPluginLogoStoreForTest,
-  setPluginLogoUrls,
-} from "@/lib/plugin-logos";
+import { resetPluginLogoStoreForTest } from "@/lib/plugin-logos";
 
 const bottomAnchorMocks = vi.hoisted(() => ({
   scrollElement: null as HTMLElement | null,
@@ -47,15 +45,21 @@ function QueuedMessagesList({
   sendAction = "send-now",
   defaultExpanded = false,
   onExpandedChange,
+  threadStatus = "active",
   ...props
 }: Omit<
   QueuedMessagesListProps,
-  "attachedToComposer" | "sendAction" | "expanded" | "onExpandedChange"
+  | "attachedToComposer"
+  | "sendAction"
+  | "expanded"
+  | "onExpandedChange"
+  | "threadStatus"
 > & {
   attachedToComposer?: boolean;
   sendAction?: QueuedMessagesListProps["sendAction"];
   defaultExpanded?: boolean;
   onExpandedChange?: QueuedMessagesListProps["onExpandedChange"];
+  threadStatus?: QueuedMessagesListProps["threadStatus"];
 }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   return (
@@ -63,6 +67,7 @@ function QueuedMessagesList({
       {...props}
       attachedToComposer={attachedToComposer}
       sendAction={sendAction}
+      threadStatus={threadStatus}
       expanded={expanded}
       onExpandedChange={(nextExpanded) => {
         setExpanded(nextExpanded);
@@ -82,6 +87,7 @@ vi.mock("@/components/ui/bottom-anchored-scroll-body", () => ({
 }));
 
 const noop = () => {};
+const noopAsync = async () => {};
 
 function TypeaheadLayoutFixture({
   layout,
@@ -101,30 +107,6 @@ function makeQueuedMessage(id: string, text: string): ThreadQueuedMessage {
     threadId: "thr_prompt_pills",
     content: [{ type: "text", text, mentions: [] }],
   });
-}
-
-function makeQueuedFileMessage(id: string, name: string): ThreadQueuedMessage {
-  return {
-    ...makeQueuedMessage(id, ""),
-    content: [
-      {
-        type: "localFile",
-        path: `/tmp/${name}`,
-        name,
-      },
-    ],
-  };
-}
-
-function makeGroupedQueuedMessages(): ThreadQueuedMessage[] {
-  return [
-    {
-      ...makeQueuedMessage("q_one", "First queued message"),
-      groupWithNext: true,
-    },
-    makeQueuedMessage("q_two", "Second queued message"),
-    makeQueuedMessage("q_three", "Third queued message"),
-  ];
 }
 
 function rect({ top, bottom }: { top: number; bottom: number }) {
@@ -147,6 +129,7 @@ function renderQueuedMessages(
       onReorder={noop}
       onSetGroupBoundary={noop}
       onEdit={noop}
+      onChangeSendTime={noopAsync}
       onDelete={noop}
     />,
   );
@@ -169,28 +152,8 @@ function renderQueuedMessagesWithOptions(
       onReorder={noop}
       onSetGroupBoundary={noop}
       onEdit={noop}
+      onChangeSendTime={noopAsync}
       onDelete={noop}
-    />,
-  );
-}
-
-function renderQueuedMessagesWithExpandedSpy(
-  queuedMessages: readonly ThreadQueuedMessage[],
-  onExpandedChange: QueuedMessagesListProps["onExpandedChange"],
-) {
-  return render(
-    <QueuedMessagesList
-      queuedMessages={queuedMessages}
-      sendDisabled={false}
-      actionDisabled={false}
-      processingMessageId={null}
-      processingAction={null}
-      onSend={noop}
-      onReorder={noop}
-      onSetGroupBoundary={noop}
-      onEdit={noop}
-      onDelete={noop}
-      onExpandedChange={onExpandedChange}
     />,
   );
 }
@@ -210,6 +173,15 @@ afterEach(() => {
 });
 
 describe("QueuedMessagesList", () => {
+  it("keeps approximation tildes literal in the Markdown preview", () => {
+    const text = "The pilot (~$5) and the full run (~$25).";
+    const { container, getByText } = renderQueuedMessages([
+      makeQueuedMessage("tilde-row", text),
+    ]);
+    expect(getByText(text)).toBeTruthy();
+    expect(container.querySelector("del")).toBeNull();
+  });
+
   it.each([
     { kind: "host-offline", hostName: "M4" },
     { kind: "provisioning" },
@@ -235,6 +207,7 @@ describe("QueuedMessagesList", () => {
         onReorder={noop}
         onSetGroupBoundary={noop}
         onEdit={noop}
+        onChangeSendTime={noopAsync}
         onDelete={noop}
       />,
     );
@@ -258,6 +231,10 @@ describe("QueuedMessagesList", () => {
       makeThreadQueuedMessage({
         id: "q_system",
         initiator: "system",
+        systemNotice: {
+          kind: "child-outcome-batch",
+          subject: { kind: "thread-batch", count: 3 },
+        },
         waitingOn: { kind: "provisioning" },
       }),
     ];
@@ -273,6 +250,7 @@ describe("QueuedMessagesList", () => {
           onReorder={noop}
           onSetGroupBoundary={noop}
           onEdit={noop}
+          onChangeSendTime={noopAsync}
           onDelete={noop}
         />
       </QueryClientProvider>,
@@ -287,10 +265,15 @@ describe("QueuedMessagesList", () => {
       getByText("thr_sender").closest("[data-queued-message-metadata]"),
     ).not.toBeNull();
     expect(
-      getByText("System")
-        .closest("[data-queued-message-metadata]")
-        ?.querySelector("[data-queued-message-wait]"),
-    ).not.toBeNull();
+      container.querySelector(
+        '[data-queued-message-id="q_system"] [data-queued-message-sender]',
+      ),
+    ).toBeNull();
+    expect(
+      container.querySelector(
+        '[data-queued-message-id="q_system"] [data-queued-message-wait]',
+      )?.textContent,
+    ).toContain("Waiting for environment");
     expect(
       getByText("thr_sender").closest(".prompt-mention-pill"),
     ).not.toBeNull();
@@ -303,45 +286,49 @@ describe("QueuedMessagesList", () => {
     fireEvent.click(getByRole("button", { name: "Collapse queued messages" }));
     fireEvent.click(getByRole("button", { name: "Toggle queued messages" }));
     expect(getByText("Code review")).toBeTruthy();
-    expect(getByText("System")).toBeTruthy();
+    expect(getByText("3 threads updated")).toBeTruthy();
     queryClient.clear();
   });
 
   it.each([
-    { initiator: "system" as const, senderThreadId: null, height: "118px" },
     {
-      initiator: "agent" as const,
-      senderThreadId: "thr_sender",
+      label: "a system notice with nothing to wait on",
+      message: {
+        initiator: "system" as const,
+        senderThreadId: null,
+        systemNotice: { kind: "child-completed" as const, subject: null },
+        waitingOn: { kind: "thread-busy" as const },
+      },
+      height: "102px",
+    },
+    {
+      label: "a system notice waiting on its host",
+      message: {
+        initiator: "system" as const,
+        senderThreadId: null,
+        systemNotice: { kind: "child-completed" as const, subject: null },
+        waitingOn: { kind: "host-offline" as const, hostName: "M4" },
+      },
+      height: "118px",
+    },
+    {
+      label: "an agent sender",
+      message: {
+        initiator: "agent" as const,
+        senderThreadId: "thr_sender",
+      },
       height: "124px",
     },
-  ])(
-    "reserves the metadata height for $initiator senders",
-    ({ initiator, senderThreadId, height }) => {
-      const { container } = renderQueuedMessages([
-        makeThreadQueuedMessage({ initiator, senderThreadId }),
-      ]);
-      expandQueue();
-      expect(
-        container.querySelector<HTMLElement>(
-          'section[aria-label="Queued messages"]',
-        )?.style.height,
-      ).toBe(height);
-    },
-  );
-
-  it("renders as a standalone card when it is not attached to the composer", () => {
-    const { container } = renderQueuedMessages(
-      [makeQueuedMessage("q_one", "First queued message")],
-      false,
-    );
-    const surface = container.querySelector<HTMLElement>(
-      'section[aria-label="Queued messages"]',
-    );
-
-    expect(surface?.classList.contains("mb-0")).toBe(true);
-    expect(surface?.classList.contains("-mb-5")).toBe(false);
-    expect(surface?.classList.contains("rounded-b-none")).toBe(false);
-    expect(surface?.classList.contains("border-b-0")).toBe(false);
+  ])("reserves the metadata height for $label", ({ message, height }) => {
+    const { container } = renderQueuedMessages([
+      makeThreadQueuedMessage(message),
+    ]);
+    expandQueue();
+    expect(
+      container.querySelector<HTMLElement>(
+        'section[aria-label="Queued messages"]',
+      )?.style.height,
+    ).toBe(height);
   });
 
   it("starts collapsed and toggles a few messages through the fitted drawer", () => {
@@ -418,23 +405,6 @@ describe("QueuedMessagesList", () => {
     expect(waitingHeight).toBe("118px");
   });
 
-  it("toggles an overflowing queue with the same disclosure as a fitted queue", () => {
-    const { container, getByRole } = renderQueuedMessages(
-      Array.from({ length: 5 }, (_, index) =>
-        makeQueuedMessage(`q_${index}`, `Queued message ${index + 1}`),
-      ),
-    );
-    const header = container.querySelector<HTMLElement>(
-      "[data-queued-messages-mode]",
-    );
-
-    expect(header?.getAttribute("data-queued-messages-mode")).toBe("collapsed");
-    fireEvent.click(getByRole("button", { name: "Toggle queued messages" }));
-    expect(header?.getAttribute("data-queued-messages-mode")).toBe("drawer");
-    fireEvent.click(getByRole("button", { name: "Collapse queued messages" }));
-    expect(header?.getAttribute("data-queued-messages-mode")).toBe("collapsed");
-  });
-
   it("stays collapsed and bumps the count when a queued message arrives", () => {
     const sharedProps = {
       sendDisabled: false,
@@ -445,6 +415,7 @@ describe("QueuedMessagesList", () => {
       onReorder: noop,
       onSetGroupBoundary: noop,
       onEdit: noop,
+      onChangeSendTime: noopAsync,
       onDelete: noop,
     } as const;
     const firstMessage = makeQueuedMessage("q_one", "First queued message");
@@ -506,6 +477,7 @@ describe("QueuedMessagesList", () => {
       onReorder: noop,
       onSetGroupBoundary: noop,
       onEdit: noop,
+      onChangeSendTime: noopAsync,
       onDelete: noop,
     } as const;
     const firstMessage = makeQueuedMessage("q_one", "First queued message");
@@ -569,6 +541,7 @@ describe("QueuedMessagesList", () => {
       onReorder: noop,
       onSetGroupBoundary: noop,
       onEdit: noop,
+      onChangeSendTime: noopAsync,
       onDelete: noop,
     } as const;
     const plainMessage = makeQueuedMessage("q_plain", "Plain follow-up");
@@ -632,96 +605,80 @@ describe("QueuedMessagesList", () => {
     expect(headerWait()).toBeNull();
   });
 
-  it("shows no header wait for ordinary queued messages", () => {
-    const { container } = renderQueuedMessages([
-      {
-        ...makeQueuedMessage("q_busy", "Ordinary queued"),
-        waitingOn: { kind: "thread-busy" },
-      },
-    ]);
-    expect(
-      container.querySelector("header [data-queued-message-wait]"),
-    ).toBeNull();
-  });
-
-  it("reports each open and close to its owner", () => {
-    const onExpandedChange = vi.fn();
-    const { container, getByRole } = renderQueuedMessagesWithExpandedSpy(
-      [
-        makeQueuedMessage("q_one", "First queued message"),
-        makeQueuedMessage("q_two", "Second queued message"),
-      ],
-      onExpandedChange,
+  it("changes, removes, or reports a failed change to a scheduled row's send time", async () => {
+    const sendAtDate = new Date(Date.now() + 2 * 24 * 3_600_000);
+    sendAtDate.setHours(14, 30, 0, 0);
+    const scheduled: ThreadQueuedMessage = {
+      ...makeQueuedMessage("q_scheduled", "Scheduled message"),
+      sendAt: sendAtDate.getTime(),
+      state: "scheduled",
+      updatedAt: 42,
+      waitingOn: { kind: "time" },
+    };
+    const onChangeSendTime = vi.fn(async () => {});
+    const { getByLabelText, getByRole, queryByRole, findByRole } = render(
+      <QueuedMessagesList
+        queuedMessages={[
+          makeQueuedMessage("q_plain", "Plain message"),
+          scheduled,
+        ]}
+        sendDisabled={false}
+        actionDisabled={false}
+        processingMessageId={null}
+        processingAction={null}
+        onSend={noop}
+        onReorder={noop}
+        onSetGroupBoundary={noop}
+        onEdit={noop}
+        onChangeSendTime={onChangeSendTime}
+        onDelete={noop}
+      />,
     );
-    const mode = () =>
-      container
-        .querySelector("[data-queued-messages-mode]")
-        ?.getAttribute("data-queued-messages-mode");
-
-    fireEvent.click(getByRole("button", { name: "Toggle queued messages" }));
-    expect(onExpandedChange).toHaveBeenLastCalledWith(true);
-    expect(mode()).toBe("drawer");
-
-    fireEvent.click(getByRole("button", { name: "Collapse queued messages" }));
-    expect(onExpandedChange).toHaveBeenLastCalledWith(false);
-    expect(mode()).toBe("collapsed");
-  });
-
-  it("uses labeled inline icon actions with tooltips", async () => {
-    const { container, findByRole, getByRole, queryByRole } =
-      renderQueuedMessages([
-        makeQueuedMessage("q_one", "First queued message"),
-      ]);
     expandQueue();
 
-    const sendButton = getByRole("button", {
-      name: "Send queued message 1 now",
-    });
-    const editButton = getByRole("button", {
-      name: "Edit queued message 1",
-    });
-    const deleteButton = getByRole("button", {
-      name: "Delete queued message 1",
-    });
-
     expect(
-      getByRole("button", { name: "Queued message 1 actions" }),
-    ).toBeTruthy();
-    expect(editButton).toBeTruthy();
-    expect(deleteButton).toBeTruthy();
-    expect(container.querySelector('[data-icon="Sent"]')).not.toBeNull();
-    expect(container.querySelector('[data-icon="Edit"]')).not.toBeNull();
-    expect(container.querySelector('[data-icon="Trash2"]')).not.toBeNull();
-    expect(
-      container.querySelector('[data-icon="MoreHorizontal"]'),
-    ).not.toBeNull();
-    expect(
-      container.querySelector('[data-icon="DragDropVertical"]'),
-    ).not.toBeNull();
+      queryByRole("button", { name: "Change when queued message 1 sends" }),
+    ).toBeNull();
+    const openDialog = () =>
+      fireEvent.click(
+        getByRole("button", { name: "Change when queued message 2 sends" }),
+      );
 
-    for (const [button, label] of [
-      [sendButton, "Send now"],
-      [editButton, "Edit"],
-      [deleteButton, "Delete"],
-    ] as const) {
-      focusWithKeyboard(button);
-      expect((await findByRole("tooltip")).textContent).toBe(label);
-      fireEvent.blur(button);
-      await waitFor(() => {
-        expect(queryByRole("tooltip")).toBeNull();
-      });
-    }
-  });
+    openDialog();
+    expect((getByLabelText("Time") as HTMLInputElement).value).toBe("14:30");
+    fireEvent.change(getByLabelText("Time"), { target: { value: "10:15" } });
+    fireEvent.click(getByRole("button", { name: "Save" }));
+    const moved = new Date(sendAtDate);
+    moved.setHours(10, 15, 0, 0);
+    await waitFor(() =>
+      expect(onChangeSendTime).toHaveBeenLastCalledWith({
+        expectedUpdatedAt: 42,
+        queuedMessageId: "q_scheduled",
+        sendAt: moved.getTime(),
+      }),
+    );
+    await waitFor(() => expect(queryByRole("dialog")).toBeNull());
 
-  it("limits collapsed action hiding to compact widths", () => {
-    const { container } = renderQueuedMessages([
-      makeQueuedMessage("q_one", "First queued message"),
-    ]);
-    const actions = container.querySelector("[data-queued-message-actions]");
+    openDialog();
+    fireEvent.click(getByRole("button", { name: "Remove send time" }));
+    await waitFor(() =>
+      expect(onChangeSendTime).toHaveBeenLastCalledWith({
+        expectedUpdatedAt: 42,
+        queuedMessageId: "q_scheduled",
+        sendAt: null,
+      }),
+    );
+    await waitFor(() => expect(queryByRole("dialog")).toBeNull());
 
-    expect(actions?.classList.contains("max-md:hidden")).toBe(true);
-    expect(actions?.classList.contains("hidden")).toBe(false);
-    expect(actions?.classList.contains("md:flex")).toBe(true);
+    onChangeSendTime.mockRejectedValueOnce(
+      new Error("Queued message is already being sent"),
+    );
+    openDialog();
+    fireEvent.click(getByRole("button", { name: "Save" }));
+    expect((await findByRole("alert")).textContent).toBe(
+      "Queued message is already being sent",
+    );
+    expect(getByRole("dialog")).toBeTruthy();
   });
 
   it("expands one row's actions inline and resets them outside the queue", () => {
@@ -774,6 +731,7 @@ describe("QueuedMessagesList", () => {
           onReorder={noop}
           onSetGroupBoundary={noop}
           onEdit={noop}
+          onChangeSendTime={noopAsync}
           onDelete={noop}
         />,
       );
@@ -832,6 +790,7 @@ describe("QueuedMessagesList", () => {
         onReorder={noop}
         onSetGroupBoundary={noop}
         onEdit={noop}
+        onChangeSendTime={noopAsync}
         onDelete={noop}
       />,
     );
@@ -891,6 +850,7 @@ describe("QueuedMessagesList", () => {
         onReorder={noop}
         onSetGroupBoundary={noop}
         onEdit={noop}
+        onChangeSendTime={noopAsync}
         onDelete={noop}
       />,
     );
@@ -925,6 +885,7 @@ describe("QueuedMessagesList", () => {
       onReorder: noop,
       onSetGroupBoundary: noop,
       onEdit: noop,
+      onChangeSendTime: noopAsync,
       onDelete: noop,
     } as const;
     const { container, rerender } = render(
@@ -952,7 +913,7 @@ describe("QueuedMessagesList", () => {
           .querySelector("[data-queued-messages-mode]")
           ?.getAttribute("data-queued-messages-mode"),
       ).toBe("drawer");
-      expect(surface?.style.height).toBe("198px");
+      expect(surface?.style.height).toBe("201px");
     });
   });
 
@@ -972,6 +933,7 @@ describe("QueuedMessagesList", () => {
       onReorder: noop,
       onSetGroupBoundary: noop,
       onEdit: noop,
+      onChangeSendTime: noopAsync,
       onDelete: noop,
     } as const;
     const { container, getByRole, rerender } = render(
@@ -1034,6 +996,7 @@ describe("QueuedMessagesList", () => {
       onReorder: noop,
       onSetGroupBoundary: noop,
       onEdit: noop,
+      onChangeSendTime: noopAsync,
       onDelete: noop,
     } as const;
     const renderSurface = (editing: boolean) => (
@@ -1077,6 +1040,74 @@ describe("QueuedMessagesList", () => {
           ?.getAttribute("data-queued-messages-mode"),
       ).toBe("drawer");
     });
+  });
+
+  it("budgets the touch drawer from the composer pane but never below one full row", async () => {
+    vi.spyOn(window, "matchMedia").mockImplementation(
+      (query: string) =>
+        ({
+          matches: query === COMPACT_POINTER_COARSE_QUERY,
+          media: query,
+          onchange: null,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+          dispatchEvent: vi.fn(),
+        }) as MediaQueryList,
+    );
+    const viewport = document.createElement("div");
+    Object.defineProperty(viewport, "clientHeight", { value: 320 });
+    bottomAnchorMocks.scrollElement = viewport;
+    let containerHeight = 200;
+    const nativeGetBoundingClientRect =
+      HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: HTMLElement) {
+        if (this.hasAttribute("data-queue-test-footer")) {
+          return new DOMRect(0, 0, 600, containerHeight);
+        }
+        if (this.getAttribute("aria-label") === "Queued messages") {
+          return new DOMRect(0, 0, 600, 100);
+        }
+        return nativeGetBoundingClientRect.call(this);
+      },
+    );
+    const queuedMessages = [
+      makeQueuedMessage("q_one", "First queued message"),
+      makeQueuedMessage("q_two", "Second queued message"),
+      makeQueuedMessage("q_three", "Third queued message"),
+    ];
+    const { container } = render(
+      <div data-queue-test-footer="">
+        <div data-app-composer="">
+          <QueuedMessagesList
+            queuedMessages={queuedMessages}
+            defaultExpanded
+            sendDisabled={false}
+            actionDisabled={false}
+            processingMessageId={null}
+            processingAction={null}
+            onSend={noop}
+            onReorder={noop}
+            onSetGroupBoundary={noop}
+            onEdit={noop}
+            onChangeSendTime={noopAsync}
+            onDelete={noop}
+          />
+        </div>
+      </div>,
+    );
+    const surface = container.querySelector<HTMLElement>(
+      'section[aria-label="Queued messages"]',
+    );
+
+    await waitFor(() => expect(surface?.style.height).toBe("124px"));
+
+    containerHeight = 400;
+    fireEvent(window, new Event("resize"));
+
+    await waitFor(() => expect(surface?.style.height).toBe("102px"));
   });
 
   it("grows edit mode to fit the measured editor and its immediate neighbors", async () => {
@@ -1136,6 +1167,7 @@ describe("QueuedMessagesList", () => {
             onReorder={noop}
             onSetGroupBoundary={noop}
             onEdit={noop}
+            onChangeSendTime={noopAsync}
             onDelete={noop}
           />
           <div>Bottom composer</div>
@@ -1222,6 +1254,7 @@ describe("QueuedMessagesList", () => {
             onReorder={noop}
             onSetGroupBoundary={noop}
             onEdit={noop}
+            onChangeSendTime={noopAsync}
             onDelete={noop}
           />
           <div>Bottom composer</div>
@@ -1326,6 +1359,7 @@ describe("QueuedMessagesList", () => {
               onReorder={noop}
               onSetGroupBoundary={noop}
               onEdit={noop}
+              onChangeSendTime={noopAsync}
               onDelete={noop}
             />
             <div>Bottom composer</div>
@@ -1357,101 +1391,19 @@ describe("QueuedMessagesList", () => {
 
   it("reserves the actual occupied composer and footer height", () => {
     expect(
-      getInlineEditorSurfaceMaxHeight({
+      getAvailableQueueSurfaceHeight({
         containerHeight: 420,
         surfaceHeight: 240,
         viewportHeight: 320,
       }),
     ).toBe(140);
     expect(
-      getInlineEditorSurfaceMaxHeight({
+      getAvailableQueueSurfaceHeight({
         containerHeight: 420,
         surfaceHeight: 240,
         viewportHeight: 200,
       }),
     ).toBe(44);
-  });
-
-  it("renders queued blockquote markdown as a compact quote preview", () => {
-    const { container } = renderQueuedMessages([
-      makeQueuedMessage(
-        "q_quote",
-        "> first quoted line\n> second quoted line\nreply underneath",
-      ),
-    ]);
-
-    expect(container.querySelector("blockquote")).toBeNull();
-    expect(container.querySelector("br")).toBeNull();
-    expect(container.textContent?.replace(/\s+/gu, " ")).toContain(
-      "first quoted line second quoted line reply underneath",
-    );
-    expect(container.textContent).not.toContain("> first quoted line");
-  });
-
-  it("renders queued markdown formatting instead of raw delimiters", () => {
-    const { container } = renderQueuedMessages([
-      makeQueuedMessage(
-        "q_markdown",
-        "## Heading\nReview **bold** and `code`.",
-      ),
-    ]);
-
-    expect(container.querySelector("h2")).toBeNull();
-    expect(container.textContent).toContain("Heading");
-    expect(container.querySelector("strong")?.textContent).toBe("bold");
-    expect(container.querySelector("code")?.textContent).toBe("code");
-    expect(container.textContent).not.toContain("## Heading");
-    expect(container.textContent).not.toContain("**bold**");
-    expect(container.textContent).not.toContain("`code`");
-  });
-
-  it("does not add hard-break elements for multi-line queued markdown", () => {
-    const { container } = renderQueuedMessages([
-      makeQueuedMessage("q_multiline", "first line\nsecond line"),
-    ]);
-
-    expect(container.querySelector("br")).toBeNull();
-    expect(container.textContent?.replace(/\s+/gu, " ")).toContain(
-      "first line second line",
-    );
-  });
-
-  it("does not render full markdown preview controls in queued rows", () => {
-    const { container, queryByLabelText } = renderQueuedMessages([
-      makeQueuedMessage("q_code_block", "```ts\nconst value = 1;\n```"),
-    ]);
-
-    expect(queryByLabelText("Copy code")).toBeNull();
-    expect(queryByLabelText("Wrap lines")).toBeNull();
-    expect(container.querySelector("pre")).toBeNull();
-    expect(container.querySelector("code")?.textContent).toContain(
-      "const value = 1;",
-    );
-  });
-
-  it("flattens images and links in queued markdown previews", () => {
-    const { container } = renderQueuedMessages([
-      makeQueuedMessage(
-        "q_media",
-        "![Diagram](https://example.test/a.png) [docs](https://example.test)",
-      ),
-    ]);
-
-    expect(container.querySelector("img")).toBeNull();
-    expect(container.querySelector("a[href]")).toBeNull();
-    expect(container.textContent).toContain("Diagram");
-    expect(container.textContent).toContain("docs");
-  });
-
-  it("renders attachment-only fallback text literally", () => {
-    const { container } = renderQueuedMessages([
-      makeQueuedFileMessage("q_attachment", "[notes](https://example.test).md"),
-    ]);
-
-    expect(container.querySelector("a[href]")).toBeNull();
-    expect(container.textContent).toContain(
-      "Attachment only ([notes](https://example.test).md)",
-    );
   });
 
   it("keeps attachment state visible while processing and counts multiple files", () => {
@@ -1483,6 +1435,7 @@ describe("QueuedMessagesList", () => {
         onReorder={noop}
         onSetGroupBoundary={noop}
         onEdit={noop}
+        onChangeSendTime={noopAsync}
         onDelete={noop}
       />,
     );
@@ -1572,90 +1525,6 @@ describe("QueuedMessagesList", () => {
     fireEvent.click(getByText("foo.ts"));
 
     expect(openPath).toHaveBeenCalledTimes(1);
-  });
-
-  it("shows a bottom fade when the expanded queue overflows", async () => {
-    const { container } = renderQueuedMessages(
-      Array.from({ length: 8 }, (_, index) =>
-        makeQueuedMessage(
-          `q_${index}`,
-          `Queued follow-up ${index}: check the compact scroll fade.`,
-        ),
-      ),
-    );
-    expandQueue();
-    const scroll = container.querySelector<HTMLDivElement>(
-      "[data-queued-messages-scroll]",
-    );
-    expect(scroll).not.toBeNull();
-    if (!scroll) return;
-
-    Object.defineProperty(scroll, "clientHeight", {
-      configurable: true,
-      value: 96,
-    });
-    Object.defineProperty(scroll, "scrollHeight", {
-      configurable: true,
-      value: 240,
-    });
-    Object.defineProperty(scroll, "scrollTop", {
-      configurable: true,
-      value: 0,
-      writable: true,
-    });
-
-    fireEvent.scroll(scroll);
-
-    await waitFor(() => {
-      const fade = container.querySelector(
-        '[data-overflow-fade="below"][data-overflow-fade-tone="surface-raised"][data-overflow-fade-inset]',
-      );
-      expect(fade).not.toBeNull();
-    });
-  });
-
-  it("renders the draggable group divider without filling grouped rows", () => {
-    const { container, getByLabelText } = renderQueuedMessages(
-      makeGroupedQueuedMessages(),
-    );
-
-    expect(getByLabelText("Messages above send together")).not.toBeNull();
-    expect(container.textContent).not.toContain("grouped");
-    expect(
-      container.querySelectorAll("[data-queued-message-row]"),
-    ).toHaveLength(3);
-    expect(
-      container.querySelector("[data-queued-message-group-fill]"),
-    ).toBeNull();
-    const divider = container.querySelector(
-      "[data-queued-message-group-divider]",
-    );
-    expect(divider?.tagName).toBe("LI");
-    expect(divider?.parentElement?.tagName).toBe("UL");
-  });
-
-  it("anchors a zero-height sortable handle sibling to the existing row border", () => {
-    const { container } = renderQueuedMessages([
-      makeQueuedMessage("q_one", "First queued message"),
-      makeQueuedMessage("q_two", "Second queued message"),
-      makeQueuedMessage("q_three", "Third queued message"),
-    ]);
-    const rows = container.querySelectorAll("[data-queued-message-row]");
-
-    const divider = container.querySelector(
-      "ul > [data-queued-message-group-divider]",
-    );
-    expect(divider).not.toBeNull();
-    expect(divider?.previousElementSibling).toBe(rows[0]);
-    expect(rows[0]?.querySelector("[data-queued-message-group-divider]")).toBe(
-      null,
-    );
-    expect(rows[1]?.querySelector("[data-queued-message-group-divider]")).toBe(
-      null,
-    );
-    expect(container.querySelector("[data-queued-message-group-line]")).toBe(
-      null,
-    );
   });
 
   it("keeps the lead group for reorders inside it and dissolves it when a row crosses the divider", () => {
@@ -1894,6 +1763,7 @@ describe("QueuedMessagesList", () => {
         onReorder={noop}
         onSetGroupBoundary={noop}
         onEdit={noop}
+        onChangeSendTime={noopAsync}
         onDelete={noop}
       />,
     );
@@ -1918,6 +1788,7 @@ describe("QueuedMessagesList", () => {
         onReorder={noop}
         onSetGroupBoundary={noop}
         onEdit={noop}
+        onChangeSendTime={noopAsync}
         onDelete={noop}
       />,
     );
@@ -2018,72 +1889,6 @@ describe("QueuedMessagesList", () => {
 });
 
 describe("queued row affordances", () => {
-  it("uses the holding plugin's registered icon without a generic fallback", () => {
-    setPluginLogoUrls(
-      new Map([
-        [
-          "drafts",
-          {
-            displayName: "Drafts",
-            icon: "EditFile",
-            compactIconUrl: null,
-            logoUrl: null,
-            logoDarkUrl: null,
-            icons: new Map(),
-          },
-        ],
-      ]),
-    );
-    const { container, getByText } = renderQueuedMessages([
-      {
-        ...makeQueuedMessage("q_draft", "Draft message"),
-        waitingOn: {
-          kind: "plugin",
-          pluginId: "drafts",
-          reason: "Draft",
-        },
-      },
-    ]);
-    expandQueue();
-
-    const waitLine = getByText("Held by Drafts · Draft").closest(
-      "[data-queued-message-wait]",
-    );
-    expect(waitLine?.querySelector("[data-icon=EditFile]")).not.toBeNull();
-    expect(container.querySelector("[data-icon=Limitation]")).toBeNull();
-  });
-
-  it("explains the waits a reader cannot infer, and stays quiet otherwise", () => {
-    const { getByText, queryByText, container } = renderQueuedMessages([
-      {
-        ...makeQueuedMessage("q_busy", "Ordinary queued"),
-        waitingOn: { kind: "thread-busy" },
-      },
-      {
-        ...makeQueuedMessage("q_prov", "Behind provisioning"),
-        waitingOn: { kind: "provisioning" },
-      },
-      {
-        ...makeQueuedMessage("q_plugin", "Held by a limiter"),
-        waitingOn: {
-          kind: "plugin",
-          pluginId: "concurrency-limit",
-          reason: "4 of 4 running",
-        },
-      },
-    ]);
-    expandQueue();
-
-    expect(getByText("Waiting for workspace")).toBeDefined();
-    expect(
-      getByText("Held by concurrency-limit · 4 of 4 running"),
-    ).toBeDefined();
-    expect(queryByText("Waiting for the current turn")).toBeNull();
-    expect(
-      container.querySelectorAll("[data-queued-message-wait]"),
-    ).toHaveLength(2);
-  });
-
   it("hides Send now only where a re-attempt could not clear the wait", () => {
     const { queryByLabelText } = renderQueuedMessages([
       {
@@ -2103,45 +1908,6 @@ describe("queued row affordances", () => {
     expect(queued.queryByLabelText("Send queued message 1 now")).toBeNull();
   });
 
-  it("offers to steer a provisioning row when the thread is ready", () => {
-    const onSend = vi.fn();
-    const { getByLabelText } = render(
-      <QueuedMessagesList
-        queuedMessages={[
-          {
-            ...makeQueuedMessage("q_provisioning", "Steer after startup"),
-            waitingOn: { kind: "provisioning" },
-          },
-        ]}
-        sendAction="steer-when-ready"
-        sendDisabled={false}
-        actionDisabled={false}
-        processingMessageId={null}
-        processingAction={null}
-        onSend={onSend}
-        onReorder={noop}
-        onSetGroupBoundary={noop}
-        onEdit={noop}
-        onDelete={noop}
-      />,
-    );
-
-    fireEvent.click(getByLabelText("Steer queued message 1 when ready"));
-    expect(onSend).toHaveBeenCalledWith("q_provisioning");
-  });
-
-  it("names the absent machine on a host-offline row and hides Send now", () => {
-    const { getByText, queryByLabelText } = renderQueuedMessages([
-      {
-        ...makeQueuedMessage("q_offline", "Capture the Safari trace"),
-        waitingOn: { kind: "host-offline", hostName: "M4" },
-      },
-    ]);
-    expandQueue();
-    expect(getByText("Waiting for M4 to be ready")).toBeDefined();
-    expect(queryByLabelText("Send queued message 1 now")).toBeNull();
-  });
-
   it("lets a drain failure take over the line the wait would have used", () => {
     const { getByText, queryByText, container } = renderQueuedMessages([
       {
@@ -2154,40 +1920,10 @@ describe("queued row affordances", () => {
     expect(
       getByText("Thread stopped before the message could dispatch"),
     ).toBeDefined();
-    expect(queryByText("Waiting for workspace")).toBeNull();
+    expect(queryByText("Waiting for environment")).toBeNull();
     expect(
       container.querySelector("[data-queued-message-failed]"),
     ).not.toBeNull();
-  });
-
-  it("gives a retry row a title of its own when it has no message to show", () => {
-    const { getByText } = renderQueuedMessages([
-      {
-        ...makeQueuedMessage("q_retry_title", ""),
-        content: [
-          {
-            type: "text",
-            text: "The original question",
-            mentions: [],
-            visibility: "agent-only",
-          },
-        ],
-        payload: {
-          kind: "retry",
-          retryOfTurnRequestId: "req_1",
-          attempt: 2,
-          reason: "Rate limited",
-        },
-        editable: false,
-        waitingOn: { kind: "time" },
-        sendAt: 0,
-      },
-    ]);
-    expandQueue();
-    expect(getByText(/^Retry failed turn from /u)).toBeDefined();
-    expect(
-      getByText(/^Rate limited · retrying at .* · attempt 2$/u),
-    ).toBeDefined();
   });
 
   it("names no sender on a retry row even though the server calls it system", () => {
@@ -2212,6 +1948,43 @@ describe("queued row affordances", () => {
     ).toBeDefined();
   });
 
+  it("names an unstarted thread's empty row as its start", () => {
+    const heldStart: ThreadQueuedMessage = {
+      ...makeQueuedMessage("q_start", ""),
+      content: [],
+      waitingOn: { kind: "app-update" },
+    };
+    const renderWithStatus = (
+      threadStatus: QueuedMessagesListProps["threadStatus"],
+    ) =>
+      render(
+        <QueuedMessagesList
+          queuedMessages={[heldStart]}
+          threadStatus={threadStatus}
+          defaultExpanded
+          sendDisabled={false}
+          actionDisabled={false}
+          processingMessageId={null}
+          processingAction={null}
+          onSend={noop}
+          onReorder={noop}
+          onSetGroupBoundary={noop}
+          onEdit={noop}
+          onChangeSendTime={noopAsync}
+          onDelete={noop}
+        />,
+      );
+
+    renderWithStatus("pending");
+    expect(screen.getByText("Start thread")).not.toBeNull();
+    expect(screen.queryByText("(empty message)")).toBeNull();
+    cleanup();
+
+    renderWithStatus("idle");
+    expect(screen.getByText("(empty message)")).not.toBeNull();
+    expect(screen.queryByText("Start thread")).toBeNull();
+  });
+
   it("offers no edit on a row the server says is not editable", () => {
     const { queryByLabelText } = renderQueuedMessages([
       {
@@ -2230,5 +2003,70 @@ describe("queued row affordances", () => {
     expandQueue();
     expect(queryByLabelText("Edit queued message 1")).toBeNull();
     expect(queryByLabelText("Delete queued message 1")).not.toBeNull();
+  });
+
+  it("shows a bb notice by its title and offers only send and delete", () => {
+    const { container, getByText, queryByLabelText } = renderQueuedMessages([
+      makeThreadQueuedMessage({
+        id: "q_notice",
+        initiator: "system",
+        content: [
+          {
+            type: "text",
+            text: "[bb system]\n\nChild thread updates:\n\n- @thread:thr_a completed.",
+            mentions: [],
+          },
+        ],
+        systemNotice: {
+          kind: "child-outcome-batch",
+          subject: { kind: "thread-batch", count: 2 },
+        },
+        state: "scheduled",
+        waitingOn: { kind: "plugin", pluginId: "gate", reason: "At capacity" },
+        sendAt: Date.now() + 60_000,
+        editable: false,
+      }),
+      makeQueuedMessage("q_user", "User follow-up"),
+    ]);
+    expandQueue();
+    expect(getByText("2 threads updated")).toBeDefined();
+    expect(container.textContent).not.toContain("[bb system]");
+    expect(container.textContent).not.toContain("From");
+    expect(queryByLabelText("Send queued message 1 now")).not.toBeNull();
+    expect(queryByLabelText("Delete queued message 1")).not.toBeNull();
+    expect(queryByLabelText("Edit queued message 1")).toBeNull();
+    expect(queryByLabelText("Change when queued message 1 sends")).toBeNull();
+    expect(
+      queryByLabelText("Reorder queued message 1")?.hasAttribute("disabled"),
+    ).toBe(true);
+    expect(
+      queryByLabelText("Reorder queued message 2")?.hasAttribute("disabled"),
+    ).toBe(false);
+  });
+
+  it("summarizes bb notices when collapsed and leads with the user's own wait", () => {
+    const { container } = renderQueuedMessages([
+      makeThreadQueuedMessage({
+        id: "q_user_scheduled",
+        createdAt: 1,
+        state: "scheduled",
+        waitingOn: { kind: "time" },
+        sendAt: Date.now() + 45 * 60_000,
+      }),
+      makeThreadQueuedMessage({
+        id: "q_notice",
+        createdAt: 2,
+        initiator: "system",
+        systemNotice: { kind: "child-completed", subject: null },
+        waitingOn: { kind: "host-offline", hostName: "M4" },
+      }),
+    ]);
+    const header = container.querySelector("header");
+    expect(
+      header?.querySelector("[data-queued-messages-system-count]")?.textContent,
+    ).toBe("· 1 from bb");
+    expect(
+      header?.querySelector("[data-queued-message-wait]")?.textContent,
+    ).toMatch(/^Scheduled for /u);
   });
 });

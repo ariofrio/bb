@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { defaultExperiments } from "@bb/domain";
 import {
   computeThreadTimelineDelta,
   type ThreadTimelineResponse,
@@ -14,9 +13,7 @@ import {
   makeThreadResponse,
   makeThreadTimelineResponse,
 } from "@/test/fixtures/thread-responses";
-import { makeSystemConfig } from "@/test/fixtures/system-config";
 import {
-  systemConfigQueryKey,
   threadDetailBootstrapQueryKey,
   threadQueryKey,
   threadTimelineQueryKey,
@@ -218,17 +215,9 @@ function createScrollbackStory(delivery: TimelineDelivery): {
       titleFallback: "Scrollback",
     }),
     canSpawnChild: false,
+    failedTurn: null,
   });
   const timelineKey = threadTimelineQueryKey(THREAD_ID);
-  queryClient.setQueryData(
-    systemConfigQueryKey(),
-    makeSystemConfig({
-      experiments: {
-        ...defaultExperiments,
-        timelinePush: delivery === "push",
-      },
-    }),
-  );
   queryClient.setQueryData(threadDetailBootstrapQueryKey(THREAD_ID), thread);
   queryClient.setQueryData(threadQueryKey(THREAD_ID), thread);
   queryClient.setQueryData(timelineKey, server.latest());
@@ -298,7 +287,7 @@ function ScrollbackStory({
         ? jsonResponse(400, {
             code: "invalid_request",
             message:
-              "Timeline pagination cursor is no longer available; reload the latest page",
+              "Timeline pagination cursor is not valid or no longer available: beforeAnchorSeq and beforeAnchorId must be the timelinePage.olderCursor of a page of this thread's timeline, unchanged. Reload the latest page and page from its olderCursor",
           })
         : jsonResponse(200, page);
     };
@@ -369,7 +358,6 @@ function ScrollbackTimeline() {
       timelineRows={timeline.timelineRows}
       threadId={THREAD_ID}
       threadRuntimeDisplayStatus="idle"
-      workspaceRootPath={undefined}
     />
   );
 }

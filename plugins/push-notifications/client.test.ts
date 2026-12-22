@@ -14,6 +14,9 @@ class TestNotification {
   ) {
     TestNotification.instances.push(this);
   }
+  get tag(): string {
+    return this.options.tag ?? "";
+  }
 }
 const message = {
   id: "event-1",
@@ -80,25 +83,6 @@ afterEach(() => {
 });
 
 describe("client system notifications", () => {
-  it.each([
-    { platform: "macos", icon: undefined },
-    { platform: "linux", icon: "http://localhost:3000/icon-192.png" },
-    { platform: "web", icon: "http://localhost:3000/icon-192.png" },
-  ])(
-    "uses the appropriate notification icon on $platform",
-    async ({ platform, icon }) => {
-      if (platform !== "web") vi.stubGlobal("bbDesktop", { platform });
-      const delivery = createClientDelivery(vi.fn());
-      await delivery.deliver(
-        { ...message, channels: [platform === "web" ? "web" : "desktop"] },
-        true,
-      );
-      expect(TestNotification.instances).toHaveLength(1);
-      expect(TestNotification.instances[0]?.options.icon).toBe(icon);
-      delivery.dispose();
-    },
-  );
-
   it.each([
     { platform: "linux", native: true },
     { platform: "macos", native: true },
@@ -232,6 +216,24 @@ describe("client system notifications", () => {
     await first.deliver({ ...message, id: "event-3" }, true);
     expect(TestNotification.instances).toHaveLength(2);
     second.dispose();
+  });
+
+  it("closes only the read thread's notification when it is dismissed", async () => {
+    const delivery = createClientDelivery(vi.fn());
+    await delivery.deliver(message, true);
+    await delivery.deliver(
+      { ...message, id: "event-2", threadId: "thread-2" },
+      true,
+    );
+    const [read, other] = TestNotification.instances;
+
+    delivery.dismiss({ threadId: "thread-1" });
+    delivery.dismiss({ threadId: "thread-1" });
+    delivery.dismiss({ thread: "thread-2" });
+
+    expect(read?.close).toHaveBeenCalledOnce();
+    expect(other?.close).not.toHaveBeenCalled();
+    delivery.dispose();
   });
 
   it("respects channel, permission, disabled state, and malformed input", async () => {

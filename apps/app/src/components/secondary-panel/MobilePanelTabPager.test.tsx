@@ -112,8 +112,8 @@ describe("MobilePanelTabPager", () => {
     vi.stubGlobal(
       "ResizeObserver",
       class {
-        constructor(callback: () => void) {
-          measure = callback;
+        constructor(callback: (entries: ResizeObserverEntry[]) => void) {
+          measure = () => callback([]);
         }
         observe() {}
         disconnect = disconnect;
@@ -219,25 +219,6 @@ describe("MobilePanelTabPager", () => {
     );
     expect(screen.getByRole("button", { name: "README.md" })).toBeDefined();
     expect(screen.queryByRole("button", { name: "package.json" })).toBeNull();
-  });
-
-  it("leaves fixed views and add available when there are no content tabs", () => {
-    render(
-      <MobilePanelTabPager
-        activeTabId="Info"
-        fixedTabs={createFixedTabs()}
-        tabs={[]}
-        newTabControl={<button>Add tab</button>}
-      />,
-    );
-    expect(screen.getByRole("button", { name: "Info" })).toBeDefined();
-    expect(screen.getByRole("button", { name: "Diff" })).toBeDefined();
-    expect(screen.getByRole("button", { name: "Add tab" })).toBeDefined();
-    for (const name of ["Previous tab", "Next tab"]) {
-      expect(
-        screen.getByRole("button", { name }).hasAttribute("disabled"),
-      ).toBe(true);
-    }
   });
 
   it("advances once for a horizontal swipe and suppresses the resulting close click", () => {

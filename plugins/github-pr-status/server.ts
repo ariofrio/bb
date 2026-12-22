@@ -1,6 +1,7 @@
 import {
   cliCommand,
   defineCli,
+  experimental_BbHttpError,
   experimental_PluginRpcRefusal,
   PluginCliError,
   type BbPluginApi,
@@ -14,6 +15,7 @@ import {
   type EnvironmentPullRequest,
   type HostPullRequestAction,
   type HostPullRequestLookup,
+  type HostRefs,
   type PullRequest,
 } from "./contract.js";
 import { createPullRequestPersistence } from "./persistence.js";
@@ -58,15 +60,6 @@ type Environment = Awaited<
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function httpStatusOf(error: unknown): number | null {
-  return typeof error === "object" &&
-    error !== null &&
-    "status" in error &&
-    typeof error.status === "number"
-    ? error.status
-    : null;
 }
 
 function refuse(message: string): never {
@@ -143,7 +136,8 @@ export default function githubPrStatusPlugin(bb: BbPluginApi): void {
     try {
       return await bb.sdk.environments.get({ environmentId });
     } catch (error) {
-      if (httpStatusOf(error) === 404) return null;
+      if (error instanceof experimental_BbHttpError && error.status === 404)
+        return null;
       throw error;
     }
   }
@@ -188,7 +182,11 @@ export default function githubPrStatusPlugin(bb: BbPluginApi): void {
     }
   }
 
-  type ViewRead = { path: string; url: string | null; refresh: boolean };
+  type ViewRead = {
+    path: string;
+    known: { url: string; branchName: string | null } | null;
+    refresh: boolean;
+  };
   type PreparedLoad =
     | { kind: "done"; result: EnvironmentPullRequest }
     | { kind: "view"; hostId: string; read: ViewRead };
@@ -229,31 +227,31 @@ export default function githubPrStatusPlugin(bb: BbPluginApi): void {
             message: `${machine.name} isn't available. Start the machine and try again.`,
           },
         };
-      const refs = await host.call(
-        "upstream",
-        { path: environment.path },
-        { hostId: environment.hostId },
-      );
-      if (
-        url !== null &&
-        store.currentUrl(environmentId) === url &&
-        lookedUpBranches.has(environmentId) &&
-        lookedUpBranches.get(environmentId) !== refs.branchName
-      )
-        url = null;
-      lookedUpBranches.set(environmentId, refs.branchName);
-      upstreams.set(environmentId, refs.oid);
-      return {
-        kind: "view",
-        hostId: environment.hostId,
-        read: { path: environment.path, url, refresh },
-      };
     } catch (error) {
       return {
         kind: "done",
         result: { outcome: "unavailable", message: errorMessage(error) },
       };
     }
+    const rediscover =
+      url !== null &&
+      store.currentUrl(environmentId) === url &&
+      store.isSettled(environmentId);
+    return {
+      kind: "view",
+      hostId: environment.hostId,
+      read: {
+        path: environment.path,
+        known:
+          url === null || rediscover
+            ? null
+            : {
+                url,
+                branchName: lookedUpBranches.get(environmentId) ?? null,
+              },
+        refresh,
+      },
+    };
   }
 
   function toEnvironmentPullRequest(
@@ -272,11 +270,15 @@ export default function githubPrStatusPlugin(bb: BbPluginApi): void {
     }
   }
 
+  type LoadOutcome = {
+    result: EnvironmentPullRequest;
+    refs: HostRefs | null;
+  };
   type QueuedLoad = {
     environmentId: string;
     url: string | null;
     refresh: boolean;
-    resolve(result: EnvironmentPullRequest): void;
+    resolve(outcome: LoadOutcome): void;
   };
   let queuedLoads: QueuedLoad[] = [];
   let loadsStartedAt = 0;
@@ -287,27 +289,37 @@ export default function githubPrStatusPlugin(bb: BbPluginApi): void {
     batch: readonly { read: ViewRead; load: QueuedLoad }[],
   ): Promise<void> {
     try {
-      const lookups = await host.call(
+      const results = await host.call(
         "views",
         { reads: batch.map((entry) => entry.read) },
         { hostId },
       );
       batch.forEach((entry, index) => {
-        const lookup = lookups[index];
-        entry.load.resolve(
-          lookup === undefined
-            ? {
-                outcome: "unavailable",
-                message: "The machine returned no pull request result",
-              }
-            : toEnvironmentPullRequest(lookup),
-        );
+        const view = results[index];
+        if (view === undefined) {
+          entry.load.resolve({
+            result: {
+              outcome: "unavailable",
+              message: "The machine returned no pull request result",
+            },
+            refs: null,
+          });
+          return;
+        }
+        if (view.refs !== null) {
+          lookedUpBranches.set(entry.load.environmentId, view.refs.branchName);
+          upstreams.set(entry.load.environmentId, view.refs.oid);
+        }
+        entry.load.resolve({
+          result: toEnvironmentPullRequest(view.lookup),
+          refs: view.refs,
+        });
       });
     } catch (error) {
       for (const entry of batch)
         entry.load.resolve({
-          outcome: "unavailable",
-          message: errorMessage(error),
+          result: { outcome: "unavailable", message: errorMessage(error) },
+          refs: null,
         });
     }
   }
@@ -322,7 +334,7 @@ export default function githubPrStatusPlugin(bb: BbPluginApi): void {
     prepared.forEach((entry, index) => {
       const load = loads[index]!;
       if (entry.kind === "done") {
-        load.resolve(entry.result);
+        load.resolve({ result: entry.result, refs: null });
         return;
       }
       const group = views.get(entry.hostId) ?? [];
@@ -359,6 +371,16 @@ export default function githubPrStatusPlugin(bb: BbPluginApi): void {
     url: string | null,
     refresh: boolean,
   ): Promise<EnvironmentPullRequest> {
+    return loadPullRequestAndBranch(environmentId, url, refresh).then(
+      ({ result }) => result,
+    );
+  }
+
+  function loadPullRequestAndBranch(
+    environmentId: string,
+    url: string | null,
+    refresh: boolean,
+  ): Promise<LoadOutcome> {
     return new Promise((resolve) => {
       if (queuedLoads.length === 0) loadsStartedAt = Date.now();
       queuedLoads.push({ environmentId, url, refresh, resolve });
@@ -474,7 +496,17 @@ export default function githubPrStatusPlugin(bb: BbPluginApi): void {
         `${machine.name} isn't available, so its pull request can't be changed. Start the machine and try again.`,
       );
     }
-    const result = await loadPullRequest(environmentId, null, true);
+    const url = store.currentUrl(environmentId);
+    const checked = await loadPullRequestAndBranch(environmentId, url, true);
+    let result = checked.result;
+    if (
+      url !== null &&
+      result.outcome === "available" &&
+      (result.pullRequest.state === "merged" ||
+        result.pullRequest.state === "closed" ||
+        result.pullRequest.headRefName !== checked.refs?.branchName)
+    )
+      result = await loadPullRequest(environmentId, null, true);
     if (result.outcome === "unavailable") refuse(result.message);
     if (result.outcome === "absent") refuse("No pull request found");
     return {
@@ -494,7 +526,7 @@ export default function githubPrStatusPlugin(bb: BbPluginApi): void {
     try {
       const result = await host.call(
         "act",
-        { path: target.path, action },
+        { path: target.path, url: target.pullRequest.url, action },
         { hostId: target.environment.hostId, timeoutMs: 90_000 },
       );
       if (!result.ok) refuse(result.message);
@@ -599,11 +631,22 @@ export default function githubPrStatusPlugin(bb: BbPluginApi): void {
   }
   for (const event of ["thread.idle", "thread.failed"] as const) {
     bb.events.on(event, async ({ thread }) => {
-      const environmentId = thread.environmentId;
-      if (environmentId === null || !store.isWatched(environmentId)) return;
-      if (!store.hasPullRequest(environmentId))
-        store.refresh(environmentId, true);
-      else if (await turnRanGh(thread.id)) store.recheck(environmentId);
+      const environmentIds = [
+        ...(thread.environmentId === null ? [] : [thread.environmentId]),
+        ...thread.workEnvironmentIds,
+      ];
+      let ranGh: boolean | undefined;
+      for (const environmentId of environmentIds) {
+        const watched = store.isWatched(environmentId);
+        if (watched && !store.hasPullRequest(environmentId)) {
+          store.refresh(environmentId, true);
+          continue;
+        }
+        ranGh ??= await turnRanGh(thread.id);
+        if (!ranGh) continue;
+        if (watched) store.recheck(environmentId);
+        else void store.check(environmentId);
+      }
     });
   }
 

@@ -16,6 +16,7 @@ import { z } from "zod";
 const systemMessageKindValues = [
   "ownership-assigned",
   "ownership-removed",
+  "ownership-batch",
   "child-needs-attention",
   "child-completed",
   "child-failed",
@@ -33,6 +34,7 @@ export const systemThreadInterruptedReasonSchema = z.enum([
   "host-daemon-restarted",
   "host-removed",
   "provider-turn-idle",
+  "server-restarted",
 ]);
 export type SystemThreadInterruptedReason = z.infer<
   typeof systemThreadInterruptedReasonSchema

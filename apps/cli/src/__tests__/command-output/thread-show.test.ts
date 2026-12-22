@@ -93,53 +93,96 @@ describe("bb thread show command output", () => {
     };
   }
 
-  it.each([
-    {
-      flag: "archived",
-      stamp: { archivedAt: 1_700_000_000_000 },
-      label: "Archived:",
-    },
-    {
-      flag: "pinned",
-      stamp: { pinnedAt: 1_700_000_000_000 },
-      label: "Pinned:",
-    },
-  ])(
-    "bb thread show prints $flag timestamp for $flag threads",
-    async ({ flag, stamp, label }) => {
-      const thread: domain.Thread = fixtures.makeThread({
-        id: `thread-${flag}-1`,
-        projectId: "proj-1",
-        providerId: "codex",
-        status: "idle",
-        createdAt: 1,
-        updatedAt: 2,
-        ...stamp,
-      });
-      const get = vi.fn(async () => thread);
-      const timelineGet = fixtures.makeEmptyTimelineGetMock();
-      stubServerApi({
-        "v1.threads.:id.$get": get,
-        "v1.threads.:id.timeline.$get": timelineGet,
-      });
+  it("bb thread show prints the provider, and the model and reasoning level the next turn uses", async () => {
+    const thread = fixtures.makeThreadResponse({
+      id: "thread-execution-1",
+      projectId: "proj-1",
+      providerId: "claude-code",
+      status: "idle",
+    });
+    const executionOptions: domain.ResolvedThreadExecutionOptions = {
+      model: "claude-haiku-5-5",
+      reasoningLevel: "low",
+      serviceTier: "default",
+      permissionMode: "auto",
+      source: "client/turn/requested",
+    };
+    const executionOptionsGet =
+      fixtures.makeDefaultExecutionOptionsGetMock(executionOptions);
+    stubServerApi({
+      "v1.threads.:id.$get": vi.fn(async () => thread),
+      "v1.threads.:id.head-state.$get": fixtures.makeEmptyHeadStateGetMock(),
+      "v1.threads.:id.default-execution-options.$get": executionOptionsGet,
+    });
 
-      await runCommand(["thread", "show", `thread-${flag}-1`], register);
+    await runCommand(["thread", "show", "thread-execution-1"], register);
 
-      expect(get).toHaveBeenCalledWith({
-        param: { id: `thread-${flag}-1` },
-      });
-      expect(timelineGet).toHaveBeenCalledWith({
-        param: { id: `thread-${flag}-1` },
-        query: { summaryOnly: "true" },
-      });
-      const lines = collectLogLines(vi.mocked(console.log));
-      expect(lines.some((line) => line.includes(label))).toBe(true);
-    },
-  );
+    expect(executionOptionsGet).toHaveBeenCalledWith({
+      param: { id: "thread-execution-1" },
+    });
+    const lines = collectLogLines(vi.mocked(console.log));
+    expect(lines).toEqual(
+      expect.arrayContaining([
+        "  Provider: claude-code",
+        "  Model: claude-haiku-5-5",
+        "  Reasoning level: low",
+      ]),
+    );
+
+    vi.mocked(console.log).mockClear();
+    await runCommand(
+      ["thread", "show", "thread-execution-1", "--json"],
+      register,
+    );
+
+    expect(
+      JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
+    ).toMatchObject({ thread, executionOptions });
+  });
+
+  it("bb thread show reports a failed turn and whether a retry is queued", async () => {
+    const thread = fixtures.makeThreadResponse({
+      id: "thread-failed-turn",
+      projectId: "proj-1",
+      providerId: "claude-code",
+      status: "error",
+      failedTurn: {
+        turnRequestId: "creq_failed",
+        inputAccepted: false,
+        retryQueued: false,
+      },
+    });
+    const get = vi.fn(async () => thread);
+    stubServerApi({
+      "v1.threads.:id.$get": get,
+      "v1.threads.:id.head-state.$get": fixtures.makeEmptyHeadStateGetMock(),
+      "v1.threads.:id.default-execution-options.$get":
+        fixtures.makeDefaultExecutionOptionsGetMock(),
+    });
+
+    await runCommand(["thread", "show", "thread-failed-turn"], register);
+    expect(collectLogLines(vi.mocked(console.log))).toContain(
+      "  Failed turn: creq_failed (the agent never received it; retry with bb thread retry thread-failed-turn)",
+    );
+
+    vi.mocked(console.log).mockClear();
+    get.mockResolvedValue({
+      ...thread,
+      failedTurn: {
+        turnRequestId: "creq_failed",
+        inputAccepted: true,
+        retryQueued: true,
+      },
+    });
+    await runCommand(["thread", "show", "thread-failed-turn"], register);
+    expect(collectLogLines(vi.mocked(console.log))).toContain(
+      "  Failed turn: creq_failed (the agent received it; a retry is queued)",
+    );
+  });
 
   it("bb thread show --self resolves from BB_THREAD_ID", async () => {
     vi.stubEnv("BB_THREAD_ID", "thread-show-self");
-    const thread: domain.Thread = fixtures.makeThread({
+    const thread = fixtures.makeThreadResponse({
       id: "thread-show-self",
       projectId: "proj-1",
       providerId: "codex",
@@ -148,10 +191,12 @@ describe("bb thread show command output", () => {
       updatedAt: 2,
     });
     const get = vi.fn(async () => thread);
-    const timelineGet = fixtures.makeEmptyTimelineGetMock();
+    const headStateGet = fixtures.makeEmptyHeadStateGetMock();
     stubServerApi({
       "v1.threads.:id.$get": get,
-      "v1.threads.:id.timeline.$get": timelineGet,
+      "v1.threads.:id.head-state.$get": headStateGet,
+      "v1.threads.:id.default-execution-options.$get":
+        fixtures.makeDefaultExecutionOptionsGetMock(),
     });
 
     await runCommand(["thread", "show", "--self"], register);
@@ -163,7 +208,7 @@ describe("bb thread show command output", () => {
   });
 
   it("bb thread show --work-status prints non-git environment message", async () => {
-    const thread: domain.Thread = fixtures.makeThread({
+    const thread = fixtures.makeThreadResponse({
       id: "thread-show-work-status",
       projectId: "proj-1",
       providerId: "codex",
@@ -187,11 +232,13 @@ describe("bb thread show command output", () => {
       reason: "non_git_environment",
       message: "Workspace is not a Git repository.",
     });
-    const timelineGet = fixtures.makeEmptyTimelineGetMock();
+    const headStateGet = fixtures.makeEmptyHeadStateGetMock();
     stubServerApi({
       "v1.environments.:id.$get": environmentGet,
       "v1.threads.:id.$get": get,
-      "v1.threads.:id.timeline.$get": timelineGet,
+      "v1.threads.:id.head-state.$get": headStateGet,
+      "v1.threads.:id.default-execution-options.$get":
+        fixtures.makeDefaultExecutionOptionsGetMock(),
     });
 
     await runCommand(
@@ -208,6 +255,9 @@ describe("bb thread show command output", () => {
     expect(collectLogLines(vi.mocked(console.log))).toContain(
       "Work status: Workspace is not a Git repository.",
     );
+    expect(collectLogLines(vi.mocked(console.error))).toEqual([
+      "bb thread show --work-status is deprecated and will be removed. Use:\n  bb git status env-work-status --merge-base-branch main",
+    ]);
   });
 
   it("bb thread show rejects combining a thread id with --self", async () => {
@@ -224,7 +274,7 @@ describe("bb thread show command output", () => {
   });
 
   it("bb thread show --git-diff uses the environment base branch before the repository default", async () => {
-    const thread: domain.Thread = fixtures.makeThread({
+    const thread = fixtures.makeThreadResponse({
       id: "thread-show-diff-base",
       projectId: "proj-1",
       providerId: "codex",
@@ -253,11 +303,13 @@ describe("bb thread show command output", () => {
     const get = vi.fn(async () => thread);
     const environmentGet = vi.fn(async () => environment);
     const rpc = stubGitRpc({ outcome: "available", diff: gitDiff });
-    const timelineGet = fixtures.makeEmptyTimelineGetMock();
+    const headStateGet = fixtures.makeEmptyHeadStateGetMock();
     stubServerApi({
       "v1.environments.:id.$get": environmentGet,
       "v1.threads.:id.$get": get,
-      "v1.threads.:id.timeline.$get": timelineGet,
+      "v1.threads.:id.head-state.$get": headStateGet,
+      "v1.threads.:id.default-execution-options.$get":
+        fixtures.makeDefaultExecutionOptionsGetMock(),
     });
 
     await runCommand(
@@ -271,10 +323,73 @@ describe("bb thread show command output", () => {
         target: { type: "all", mergeBaseBranch: "release" },
       },
     ]);
+    expect(collectLogLines(vi.mocked(console.error))).toEqual([
+      "bb thread show --git-diff is deprecated and will be removed. Use:\n  bb git diff env-diff-base --target all --merge-base-branch release",
+    ]);
+  });
+
+  it("bb thread show names the bb git commands for every deprecated git flag", async () => {
+    const thread = fixtures.makeThreadResponse({
+      id: "thread-show-deprecated",
+      projectId: "proj-1",
+      providerId: "codex",
+      environmentId: "env-deprecated",
+      status: "idle",
+      createdAt: 1,
+      updatedAt: 2,
+    });
+    const environment = fixtures.makeEnvironment({
+      id: "env-deprecated",
+      projectId: "proj-1",
+      hostId: "host-1",
+      mergeBaseBranch: "develop",
+      createdAt: 1,
+      updatedAt: 2,
+    });
+    stubGitRpc({
+      outcome: "not_applicable",
+      reason: "non_git_environment",
+      message: "Workspace is not a Git repository.",
+    });
+    stubServerApi({
+      "v1.environments.:id.$get": vi.fn(async () => environment),
+      "v1.threads.:id.$get": vi.fn(async () => thread),
+      "v1.threads.:id.head-state.$get": fixtures.makeEmptyHeadStateGetMock(),
+      "v1.threads.:id.default-execution-options.$get":
+        fixtures.makeDefaultExecutionOptionsGetMock(),
+    });
+
+    await runCommand(
+      [
+        "thread",
+        "show",
+        "thread-show-deprecated",
+        "--work-status",
+        "--git-diff",
+        "--diff-target",
+        "commit",
+        "--diff-sha",
+        "abc1234",
+        "--json",
+      ],
+      register,
+    );
+
+    expect(collectLogLines(vi.mocked(console.error))).toEqual([
+      [
+        "bb thread show --work-status, --git-diff, --diff-target, --diff-sha are deprecated and will be removed. Use:",
+        "  bb git status env-deprecated --merge-base-branch develop --json",
+        "  bb git diff env-deprecated --target commit --sha abc1234 --json",
+      ].join("\n"),
+    ]);
+    const payload: unknown = JSON.parse(
+      String(vi.mocked(console.log).mock.calls[0]?.[0]),
+    );
+    expect(payload).toMatchObject({ workStatus: null, gitDiff: null });
   });
 
   it("bb thread show --git-diff renders an available uncommitted diff response", async () => {
-    const thread: domain.Thread = fixtures.makeThread({
+    const thread = fixtures.makeThreadResponse({
       id: "thread-show-uncommitted-diff",
       projectId: "proj-1",
       providerId: "codex",
@@ -302,11 +417,13 @@ describe("bb thread show command output", () => {
     });
     const get = vi.fn(async () => thread);
     const environmentGet = vi.fn(async () => environment);
-    const timelineGet = fixtures.makeEmptyTimelineGetMock();
+    const headStateGet = fixtures.makeEmptyHeadStateGetMock();
     stubServerApi({
       "v1.environments.:id.$get": environmentGet,
       "v1.threads.:id.$get": get,
-      "v1.threads.:id.timeline.$get": timelineGet,
+      "v1.threads.:id.head-state.$get": headStateGet,
+      "v1.threads.:id.default-execution-options.$get":
+        fixtures.makeDefaultExecutionOptionsGetMock(),
     });
 
     await runCommand(
@@ -322,7 +439,10 @@ describe("bb thread show command output", () => {
     );
 
     expect(rpc.bodies).toEqual([
-      { environmentId: "env-uncommitted-diff", target: { type: "uncommitted" } },
+      {
+        environmentId: "env-uncommitted-diff",
+        target: { type: "uncommitted" },
+      },
     ]);
     const output = collectLogLines(vi.mocked(console.log)).join("\n");
     expect(output).toContain("Git diff:");
@@ -332,7 +452,7 @@ describe("bb thread show command output", () => {
   });
 
   it("bb thread show prints pull request details for the thread environment", async () => {
-    const thread: domain.Thread = fixtures.makeThread({
+    const thread = fixtures.makeThreadResponse({
       id: "thread-show-pr",
       projectId: "proj-1",
       providerId: "codex",
@@ -359,11 +479,13 @@ describe("bb thread show command output", () => {
       outcome: "available",
       pullRequest,
     });
-    const timelineGet = fixtures.makeEmptyTimelineGetMock();
+    const headStateGet = fixtures.makeEmptyHeadStateGetMock();
     stubServerApi({
       "v1.environments.:id.$get": environmentGet,
       "v1.threads.:id.$get": get,
-      "v1.threads.:id.timeline.$get": timelineGet,
+      "v1.threads.:id.head-state.$get": headStateGet,
+      "v1.threads.:id.default-execution-options.$get":
+        fixtures.makeDefaultExecutionOptionsGetMock(),
     });
 
     await runCommand(["thread", "show", "thread-show-pr"], register);
@@ -389,8 +511,50 @@ describe("bb thread show command output", () => {
     expect(output).toContain("Merge:        mergeable");
   });
 
+  it("bb thread show lists each environment a server thread made with its own pull request", async () => {
+    const thread = fixtures.makeThreadResponse({
+      id: "thread-show-work-env",
+      projectId: "proj-1",
+      providerId: "bb-harness",
+      status: "idle",
+      createdAt: 1,
+      updatedAt: 2,
+      workEnvironmentIds: ["env-made-newest", "env-made-older"],
+    });
+    const pullRequest = makePullRequest({ title: "Made by a server thread" });
+    const environmentGet = vi.fn();
+    const rpc = stubPullRequestRpc("env-made-newest", {
+      outcome: "available",
+      pullRequest,
+    });
+    stubServerApi({
+      "v1.environments.:id.$get": environmentGet,
+      "v1.threads.:id.$get": vi.fn(async () => thread),
+      "v1.threads.:id.head-state.$get": fixtures.makeEmptyHeadStateGetMock(),
+      "v1.threads.:id.default-execution-options.$get":
+        fixtures.makeDefaultExecutionOptionsGetMock(),
+    });
+
+    await runCommand(["thread", "show", "thread-show-work-env"], register);
+
+    expect(rpc.bodies).toEqual([
+      { keys: ["env-made-newest"] },
+      { keys: ["env-made-older"] },
+    ]);
+    const lines = collectLogLines(vi.mocked(console.log));
+    expect(lines.some((line) => line.startsWith("  Environment:"))).toBe(false);
+    const newest = lines.indexOf("  Work environment: env-made-newest");
+    const older = lines.indexOf("  Work environment: env-made-older");
+    expect(newest).toBeGreaterThan(-1);
+    expect(lines[newest + 1]).toBe(
+      "    Pull request: #42 open - Made by a server thread",
+    );
+    expect(older).toBeGreaterThan(newest);
+    expect(lines[older + 1]).toBe("    Pull request: none");
+  });
+
   it("bb thread show reports a failed pull request lookup distinctly from none", async () => {
-    const thread: domain.Thread = fixtures.makeThread({
+    const thread = fixtures.makeThreadResponse({
       id: "thread-show-pr-down",
       projectId: "proj-1",
       providerId: "codex",
@@ -412,11 +576,13 @@ describe("bb thread show command output", () => {
       outcome: "unavailable",
       message: "gh pr view failed: authentication required",
     });
-    const timelineGet = fixtures.makeEmptyTimelineGetMock();
+    const headStateGet = fixtures.makeEmptyHeadStateGetMock();
     stubServerApi({
       "v1.environments.:id.$get": environmentGet,
       "v1.threads.:id.$get": get,
-      "v1.threads.:id.timeline.$get": timelineGet,
+      "v1.threads.:id.head-state.$get": headStateGet,
+      "v1.threads.:id.default-execution-options.$get":
+        fixtures.makeDefaultExecutionOptionsGetMock(),
     });
 
     await runCommand(["thread", "show", "thread-show-pr-down"], register);
@@ -428,7 +594,7 @@ describe("bb thread show command output", () => {
   });
 
   it("bb thread show --json includes pull request details", async () => {
-    const thread: domain.Thread = fixtures.makeThread({
+    const thread = fixtures.makeThreadResponse({
       id: "thread-json-show-pr",
       projectId: "proj-1",
       providerId: "codex",
@@ -451,11 +617,13 @@ describe("bb thread show command output", () => {
       outcome: "available",
       pullRequest,
     });
-    const timelineGet = fixtures.makeEmptyTimelineGetMock();
+    const headStateGet = fixtures.makeEmptyHeadStateGetMock();
     stubServerApi({
       "v1.environments.:id.$get": environmentGet,
       "v1.threads.:id.$get": get,
-      "v1.threads.:id.timeline.$get": timelineGet,
+      "v1.threads.:id.head-state.$get": headStateGet,
+      "v1.threads.:id.default-execution-options.$get":
+        fixtures.makeDefaultExecutionOptionsGetMock(),
     });
 
     await runCommand(
@@ -467,6 +635,7 @@ describe("bb thread show command output", () => {
       JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
     ).toEqual({
       thread,
+      executionOptions: null,
       environment: {
         ...environment,
         pullRequest: {
@@ -474,12 +643,13 @@ describe("bb thread show command output", () => {
           pullRequest,
         },
       },
+      workEnvironments: [],
       pendingTodos: null,
     });
   });
 
   it("bb thread show --json prints the thread in status payload format", async () => {
-    const thread: domain.Thread = fixtures.makeThread({
+    const thread = fixtures.makeThreadResponse({
       id: "thread-json-show",
       projectId: "proj-1",
       providerId: "codex",
@@ -488,10 +658,12 @@ describe("bb thread show command output", () => {
       updatedAt: 2,
     });
     const get = vi.fn(async () => thread);
-    const timelineGet = fixtures.makeEmptyTimelineGetMock();
+    const headStateGet = fixtures.makeEmptyHeadStateGetMock();
     stubServerApi({
       "v1.threads.:id.$get": get,
-      "v1.threads.:id.timeline.$get": timelineGet,
+      "v1.threads.:id.head-state.$get": headStateGet,
+      "v1.threads.:id.default-execution-options.$get":
+        fixtures.makeDefaultExecutionOptionsGetMock(),
     });
 
     await runCommand(
@@ -503,7 +675,9 @@ describe("bb thread show command output", () => {
       JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
     ).toEqual({
       thread,
+      executionOptions: null,
       environment: null,
+      workEnvironments: [],
       pendingTodos: null,
     });
   });
