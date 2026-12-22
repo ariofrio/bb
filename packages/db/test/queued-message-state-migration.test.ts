@@ -9,9 +9,29 @@ import {
 } from "../src/index.js";
 import {
   dropThreadParentNotificationsColumn,
+  dropQueuedMessageDeliveryColumns,
+  dropPluginFailureLabelColumns,
+  dropAccessCredentialsTable,
+  rewindPluginSourceInstalls,
+  dropPluginMarketplaceEnabledColumn,
+  rewindMachineTeardownRecoveryColumns,
+  dropEnvironmentHoldColumns,
+  dropForkHistoryCopyIndex,
+  dropQueuedMessageRecheckAtColumn,
+  dropProjectFolderSchema,
+  dropThreadSearchOrderIndex,
+  rewindThreadFailureKindColumn,
+  rewindHostOwnerThreadColumn,
+  rewindHostMachineKindColumns,
+  rewindThreadPurgeStartedColumn,
+  dropQueuedMessageSourcesAndCompactFirstColumns,
+  dropThreadRunStateTables,
+  dropServerAccessRouteTables,
+  dropThreadStatusChangedAtColumn,
   rewindQueuedMessageStateMigration,
 } from "./helpers/rewind.js";
 
+import { getOwnerUserId } from "../src/data/users.js";
 interface LegacyQueuedRow {
   id: string;
   sendAt?: number | null;
@@ -51,12 +71,32 @@ function rewoundDatabase(): { db: DbConnection; threadId: string } {
   const db = createConnection(":memory:");
   migrate(db);
   const thread = createThread(db, noopNotifier, {
+    createdByUserId: getOwnerUserId(db),
     projectId: PERSONAL_PROJECT_ID,
     providerId: "test-provider",
     status: "idle",
   });
   rewindQueuedMessageStateMigration(db);
   dropThreadParentNotificationsColumn(db);
+  dropQueuedMessageDeliveryColumns(db);
+  dropThreadStatusChangedAtColumn(db);
+  dropThreadRunStateTables(db);
+  dropServerAccessRouteTables(db);
+  dropPluginFailureLabelColumns(db);
+  rewindMachineTeardownRecoveryColumns(db);
+  rewindPluginSourceInstalls(db);
+  dropAccessCredentialsTable(db);
+  dropPluginMarketplaceEnabledColumn(db);
+  dropQueuedMessageRecheckAtColumn(db);
+  dropProjectFolderSchema(db);
+  dropForkHistoryCopyIndex(db);
+  dropEnvironmentHoldColumns(db);
+  dropThreadSearchOrderIndex(db);
+  rewindThreadFailureKindColumn(db);
+  rewindHostOwnerThreadColumn(db);
+  rewindHostMachineKindColumns(db);
+  rewindThreadPurgeStartedColumn(db);
+  dropQueuedMessageSourcesAndCompactFirstColumns(db);
   return { db, threadId: thread.id };
 }
 
@@ -165,8 +205,8 @@ const documentedCombinations: readonly {
       sendAt: 9000,
     },
     migrated: {
-      state: "scheduled",
-      sendAt: 9000,
+      state: "waiting",
+      sendAt: null,
       waitingOn: limiter,
       waitHolder: "plugin:limiter",
       failureReason: null,

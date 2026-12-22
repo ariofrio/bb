@@ -11,7 +11,6 @@ import type {
   Environment,
   PromptHistoryEntry,
   ResolvedThreadExecutionOptions,
-  ThreadListEntry,
   ThreadQueuedMessage,
   ThreadWithRuntime,
 } from "@bb/domain";
@@ -44,6 +43,7 @@ import {
 import type { SendThreadMessageMutationRequest } from "../mutations/mutation-request-types";
 import {
   insertOptimisticTimelineRow,
+  insertOptimisticTimelineRowUnlessDelivered,
   optimisticallyInsertThread,
   removeOptimisticTimelineRow,
 } from "./query-cache";
@@ -80,15 +80,15 @@ interface PrefetchThreadQueuedMessagesArgs extends ThreadIdCacheArgs {
   load: (signal: AbortSignal) => Promise<ThreadQueuedMessageListResponse>;
 }
 
-type ThreadBannerActivityKind = "goal" | "plan";
-
 interface BeginCreateThreadTransactionArgs {
   queryClient: QueryClient;
 }
 
 interface CreateThreadSuccessArgs {
   queryClient: QueryClient;
-  request: AppCreateThreadRequest;
+  request: Pick<AppCreateThreadRequest, "input" | "projectId"> & {
+    environment: AppCreateThreadRequest["environment"] | null;
+  };
   thread: ThreadResponse;
 }
 
@@ -401,6 +401,7 @@ function buildOptimisticQueuedMessage({
     waitingOn: scheduledSendAt === null ? null : { kind: "time" },
     failureReason: null,
     payload: { kind: "inline" },
+    systemNotice: null,
     editable: true,
     createdAt,
     updatedAt: createdAt,
@@ -576,8 +577,11 @@ function prependThreadPromptHistory(
   );
 }
 
-function hasUnmanagedCheckoutIntent(request: AppCreateThreadRequest): boolean {
+function hasUnmanagedCheckoutIntent(
+  request: CreateThreadSuccessArgs["request"],
+): boolean {
   return (
+    request.environment !== null &&
     request.environment.type === "host" &&
     request.environment.workspace.type === "unmanaged" &&
     request.environment.workspace.branch !== undefined
@@ -591,7 +595,10 @@ function optimisticTurnRequestKind({
   if (mode === "steer" || mode === "steer-if-active") {
     return "steer";
   }
-  if (mode === "auto" && threadStatus === "active") {
+  if (
+    (mode === "auto" || mode === "steer-if-supported") &&
+    threadStatus === "active"
+  ) {
     return "steer";
   }
   return "message";
@@ -734,21 +741,10 @@ function predictStopRequest({
   });
 }
 
-function clearThreadBannerActivity(
-  activity: ThreadListEntry["activity"],
-  kind: ThreadBannerActivityKind,
-): ThreadListEntry["activity"] {
-  return {
-    ...activity,
-    ...(kind === "plan" ? { activePlanModeCount: 0 } : { activeGoalCount: 0 }),
-  };
-}
-
-function applyAuthoritativeThreadBannerCancellation({
-  kind,
+export function applyThreadPlanCancellationResult({
   queryClient,
   threadId,
-}: ThreadIdCacheArgs & { kind: ThreadBannerActivityKind }): void {
+}: ThreadIdCacheArgs): void {
   for (const [
     queryKey,
     timeline,
@@ -760,25 +756,15 @@ function applyAuthoritativeThreadBannerCancellation({
     }
     queryClient.setQueryData<ThreadTimelineResponse>(queryKey, {
       ...timeline,
-      ...(kind === "plan" ? { activePromptMode: null } : { goal: null }),
+      activePromptMode: null,
     });
   }
 
   const activity = getThreadEntity(queryClient, threadId)?.list?.activity;
   if (activity !== undefined)
     patchThreadEntity(queryClient, threadId, {
-      activity: clearThreadBannerActivity(activity, kind),
+      activity: { ...activity, activePlanModeCount: 0 },
     });
-}
-
-export function applyThreadPlanCancellationResult(
-  args: ThreadIdCacheArgs,
-): void {
-  applyAuthoritativeThreadBannerCancellation({ ...args, kind: "plan" });
-}
-
-export function applyThreadGoalClearResult(args: ThreadIdCacheArgs): void {
-  applyAuthoritativeThreadBannerCancellation({ ...args, kind: "goal" });
 }
 
 export async function beginCreateThreadTransaction({
@@ -805,7 +791,7 @@ export function applyCreateThreadResult({
 }: CreateThreadSuccessArgs): void {
   queryClient.setQueryData<ThreadResponse>(threadQueryKey(thread.id), thread);
   const environmentId =
-    request.environment.type === "reuse"
+    request.environment?.type === "reuse"
       ? request.environment.environmentId
       : thread.environmentId;
   const cachedHostId =
@@ -815,10 +801,10 @@ export function applyCreateThreadResult({
           environmentQueryKey(environmentId),
         )?.hostId ?? null);
   const selectedHostId =
-    request.environment.type === "provider" &&
+    request.environment?.type === "provider" &&
     request.environment.machine?.type === "existing"
       ? request.environment.machine.hostId
-      : request.environment.type === "host"
+      : request.environment?.type === "host"
         ? (request.environment.hostId ?? null)
         : null;
   optimisticallyInsertThread(
@@ -841,7 +827,7 @@ export function applyCreateThreadResult({
     projectId: request.projectId,
   });
   if (hasUnmanagedCheckoutIntent(request)) {
-    queryClient.invalidateQueries({
+    void queryClient.invalidateQueries({
       queryKey: projectSourceBranchesQueryKeyPrefix(request.projectId),
     });
   }
@@ -984,17 +970,18 @@ export function applySendThreadMessageSuccess({
         queryClient,
         threadId: request.id,
       }).confirm([], readThreadBack(queryClient));
-      insertOptimisticTimelineRow(
+      insertOptimisticTimelineRowUnlessDelivered({
+        messageSequence: result.messageSequence,
         queryClient,
-        request.id,
-        buildOptimisticUserMessageRow({
+        row: buildOptimisticUserMessageRow({
           createdAt: optimisticCreatedAt,
           input: request.input,
           mode: request.mode,
           threadId: request.id,
           threadStatus: transaction.previousThreadStatus,
         }),
-      );
+        threadId: request.id,
+      });
     }
     invalidateThreadQueuedMessageListQuery({
       queryClient,
@@ -1041,7 +1028,13 @@ export async function beginUpdateQueuedMessageTransaction({
         queuedMessage.id === request.queuedMessageId
           ? {
               ...queuedMessage,
-              content: request.input,
+              content: request.input ?? queuedMessage.content,
+              model: request.model ?? queuedMessage.model,
+              permissionMode:
+                request.permissionMode ?? queuedMessage.permissionMode,
+              reasoningLevel:
+                request.reasoningLevel ?? queuedMessage.reasoningLevel,
+              serviceTier: request.serviceTier ?? queuedMessage.serviceTier,
               updatedAt: optimisticUpdatedAt ?? queuedMessage.updatedAt,
             }
           : queuedMessage,
@@ -1071,6 +1064,10 @@ export function rollbackUpdateQueuedMessageTransaction({
             ? {
                 ...queuedMessage,
                 content: previousQueuedMessage.content,
+                model: previousQueuedMessage.model,
+                permissionMode: previousQueuedMessage.permissionMode,
+                reasoningLevel: previousQueuedMessage.reasoningLevel,
+                serviceTier: previousQueuedMessage.serviceTier,
                 updatedAt: previousQueuedMessage.updatedAt,
               }
             : queuedMessage,

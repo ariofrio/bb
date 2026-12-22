@@ -37,7 +37,12 @@ const OWN_STORAGE: ExperimentalLiveFileTarget = {
 const SURFACES: readonly SurfaceCase[] = [
   {
     name: "thread view",
-    scope: { threadId: "thr_1", environmentId: "env_1", hostId: "host_1" },
+    scope: {
+      threadId: "thr_1",
+      environmentId: "env_1",
+      hostId: "host_1",
+      worktrees: [],
+    },
     accepts: {
       ownWorkspace: true,
       ownHost: true,
@@ -47,7 +52,12 @@ const SURFACES: readonly SurfaceCase[] = [
   },
   {
     name: "New thread screen without a thread",
-    scope: { threadId: null, environmentId: "env_1", hostId: "host_1" },
+    scope: {
+      threadId: null,
+      environmentId: "env_1",
+      hostId: "host_1",
+      worktrees: [],
+    },
     accepts: {
       ownWorkspace: true,
       ownHost: true,
@@ -57,11 +67,46 @@ const SURFACES: readonly SurfaceCase[] = [
   },
   {
     name: "New thread screen with a machine terminal",
-    scope: { threadId: null, environmentId: null, hostId: null },
+    scope: {
+      threadId: null,
+      environmentId: null,
+      hostId: null,
+      worktrees: [],
+    },
     accepts: {
       ownWorkspace: false,
       ownHost: true,
       ownStorage: false,
+      otherWorkspace: false,
+    },
+  },
+  {
+    name: "view of a thread that runs in no environment and made a worktree",
+    scope: {
+      threadId: "thr_1",
+      environmentId: null,
+      hostId: null,
+      worktrees: [{ id: "env_1", hostId: "host_1" }],
+    },
+    accepts: {
+      ownWorkspace: true,
+      ownHost: true,
+      ownStorage: true,
+      otherWorkspace: false,
+    },
+  },
+  {
+    name: "view of a thread that runs in no environment and made no worktree",
+    scope: {
+      threadId: "thr_1",
+      environmentId: null,
+      hostId: null,
+      worktrees: [],
+    },
+    accepts: {
+      ownWorkspace: false,
+      ownHost: true,
+      ownStorage: true,
       otherWorkspace: false,
     },
   },
@@ -103,22 +148,6 @@ describe.each(SURFACES)("panel files on the $name", (surface) => {
     expect(reveal).toHaveBeenCalledTimes(accepted ? 1 : 0);
   });
 
-  it("opens host files in the same tab shape core uses", () => {
-    if (!surface.accepts.ownHost) return;
-    const { openTab, panelFiles } = renderSurface(surface);
-    panelFiles.openFilePreview({ target: OWN_HOST, location: null });
-    panelFiles.openHostFile({ lineRange: null, path: OWN_HOST.path });
-
-    const [apiRequest, coreRequest] = openTab.mock.calls.map(
-      ([request]) => request,
-    );
-    expect(apiRequest).toEqual(
-      surface.scope === null || surface.scope.threadId === null
-        ? { ...coreRequest, hostId: OWN_HOST.hostId }
-        : coreRequest,
-    );
-  });
-
   it.runIf(surface.accepts.ownWorkspace).each([
     ["HEAD", { kind: "head" }],
     ["abc1234", { kind: "merge-base", ref: "abc1234" }],
@@ -139,6 +168,23 @@ describe.each(SURFACES)("panel files on the $name", (surface) => {
     );
   });
 
+  it.runIf(surface.accepts.ownHost)(
+    "passes a one-off viewer through to the opened tab",
+    () => {
+      const { openTab, panelFiles } = renderSurface(surface);
+      const viewer = { pluginId: "pages", openerId: "page" };
+
+      expect(
+        panelFiles.openFilePreview({
+          target: OWN_HOST,
+          location: null,
+          viewer,
+        }),
+      ).toBe(true);
+      expect(openTab).toHaveBeenCalledWith(expect.anything(), { viewer });
+    },
+  );
+
   it("declines malformed targets and unavailable surfaces", () => {
     const { panelFiles: available } = renderSurface(surface);
     const { panelFiles: unavailable, openTab } = renderSurface(surface, false);
@@ -156,5 +202,41 @@ describe.each(SURFACES)("panel files on the $name", (surface) => {
       }),
     ).toBe(false);
     expect(openTab).not.toHaveBeenCalled();
+  });
+});
+
+describe("panel files on the view of a thread that runs in no environment", () => {
+  it("opens a file from a machine none of its worktrees is on", () => {
+    const openTab = vi.fn((_request: OpenSecondaryPanelTabRequest) => ({
+      id: "tab",
+    }));
+    const panelFiles = renderHookStatically(() =>
+      usePanelFiles({
+        available: true,
+        openTab,
+        reveal: vi.fn(),
+        scope: {
+          threadId: "thr_1",
+          environmentId: null,
+          hostId: null,
+          worktrees: [{ id: "env_1", hostId: "host_1" }],
+        },
+      }),
+    );
+
+    expect(
+      panelFiles.openFilePreview({
+        target: { kind: "host", hostId: "host_2", path: "/tmp/report.md" },
+        location: null,
+      }),
+    ).toBe(true);
+    expect(openTab).toHaveBeenCalledWith(
+      {
+        kind: "host-file-preview",
+        hostId: "host_2",
+        tab: { lineRange: null, path: "/tmp/report.md" },
+      },
+      undefined,
+    );
   });
 });

@@ -1,10 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  gitFilesTag,
-  gitRefsTag,
-  gitStatusTag,
-  gitViewedTag,
-} from "../contract.js";
+import { gitFilesTag, gitRefsTag, gitStatusTag } from "../contract.js";
 import {
   createCoalescedInvalidator,
   tagsForEnvironmentChanges,
@@ -12,25 +7,32 @@ import {
 
 describe("tagsForEnvironmentChanges", () => {
   it("refreshes status and files on file changes and refs too on ref changes", () => {
-    expect(tagsForEnvironmentChanges("env_1", ["work-status-changed"])).toEqual({
-      tags: [gitStatusTag("env_1"), gitFilesTag("env_1")],
-      clearCaches: true,
-      refsChanged: false,
-    });
+    expect(tagsForEnvironmentChanges("env_1", ["work-status-changed"])).toEqual(
+      {
+        tags: [gitStatusTag("env_1"), gitFilesTag("env_1")],
+        clearCaches: true,
+        refsChanged: false,
+      },
+    );
     expect(
       tagsForEnvironmentChanges("env_1", ["git-refs-changed"]).tags,
     ).toContain(gitRefsTag("env_1"));
   });
 
-  it("keeps cached git reads when only metadata or viewed marks change", () => {
+  it("refreshes only the branch list when branch names change", () => {
     expect(
-      tagsForEnvironmentChanges("env_1", ["metadata-changed"]).clearCaches,
-    ).toBe(false);
-    expect(tagsForEnvironmentChanges("env_1", ["diff-viewed-changed"])).toEqual({
-      tags: [gitViewedTag("env_1")],
+      tagsForEnvironmentChanges("env_1", ["git-branches-changed"]),
+    ).toEqual({
+      tags: [gitRefsTag("env_1")],
       clearCaches: false,
       refsChanged: false,
     });
+    expect(
+      tagsForEnvironmentChanges("env_1", [
+        "work-status-changed",
+        "git-branches-changed",
+      ]).refsChanged,
+    ).toBe(false);
   });
 });
 
@@ -47,39 +49,13 @@ describe("createCoalescedInvalidator", () => {
     const publish = vi.fn();
     const invalidator = createCoalescedInvalidator(publish);
     invalidator.invalidate("env_1", ["a"]);
-    vi.advanceTimersByTime(100);
+    vi.advanceTimersByTime(30);
     invalidator.invalidate("env_1", ["b"]);
-    vi.advanceTimersByTime(249);
+    vi.advanceTimersByTime(49);
     expect(publish).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1);
     expect(publish).toHaveBeenCalledTimes(1);
-    expect(publish.mock.calls[0]?.[0]).toEqual(["a", "b"]);
-    invalidator.dispose();
-  });
-
-  it("flushes a continuous stream of changes within the maximum wait", () => {
-    const publish = vi.fn();
-    const invalidator = createCoalescedInvalidator(publish);
-    for (let elapsed = 0; elapsed < 500; elapsed += 100) {
-      invalidator.invalidate("env_1", ["a"]);
-      vi.advanceTimersByTime(100);
-    }
-    expect(publish).toHaveBeenCalledTimes(1);
-    invalidator.dispose();
-  });
-
-  it("spaces flushes for one environment at least a second apart", () => {
-    const publish = vi.fn();
-    const invalidator = createCoalescedInvalidator(publish);
-    invalidator.invalidate("env_1", ["a"]);
-    vi.advanceTimersByTime(250);
-    expect(publish).toHaveBeenCalledTimes(1);
-    invalidator.invalidate("env_1", ["b"]);
-    vi.advanceTimersByTime(999);
-    expect(publish).toHaveBeenCalledTimes(1);
-    vi.advanceTimersByTime(1);
-    expect(publish).toHaveBeenCalledTimes(2);
-    expect(publish.mock.calls[1]?.[0]).toEqual(["b"]);
+    expect(publish.mock.calls[0]).toEqual(["env_1", ["a", "b"]]);
     invalidator.dispose();
   });
 
@@ -87,10 +63,13 @@ describe("createCoalescedInvalidator", () => {
     const publish = vi.fn();
     const invalidator = createCoalescedInvalidator(publish);
     invalidator.invalidate("env_1", ["a"]);
-    vi.advanceTimersByTime(250);
+    vi.advanceTimersByTime(50);
     invalidator.invalidate("env_2", ["b"]);
-    vi.advanceTimersByTime(250);
-    expect(publish.mock.calls.map(([tags]) => tags)).toEqual([["a"], ["b"]]);
+    vi.advanceTimersByTime(50);
+    expect(publish.mock.calls).toEqual([
+      ["env_1", ["a"]],
+      ["env_2", ["b"]],
+    ]);
     invalidator.dispose();
   });
 

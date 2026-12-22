@@ -25,6 +25,7 @@ const pluginList = (id: string, source: string) => ({
       publisherLabel: null,
       isOrphanedBuiltin: false,
       sourceDisplay: `npm · ${id} · tracks compatible`,
+      sourceNotice: null,
       updateState: {},
       enabled: true,
       description: null,
@@ -51,39 +52,35 @@ describe("bb plugin update commands", () => {
   const register: CommandRegistrar = (program) =>
     registerPluginCommands(program, () => "http://server");
 
-  it("outdated renders every outcome, reasons, and the dev-build annotation", async () => {
+  it("outdated names releases outside the saved range and how to take them", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(
       Response.json({
         results: [
-          { id: "a", outcome: "current", installed: version("1.0.0") },
           {
-            id: "b",
-            outcome: "update-available",
-            installed: version("1.0.0"),
-            candidate: version("1.1.0"),
-          },
-          {
-            id: "c",
-            outcome: "pinned",
-            installed: version("2.0.0"),
-            candidate: version("3.0.0"),
-          },
-          {
-            id: "d",
-            outcome: "incompatible",
-            devMode: true,
-            installed: version("1.0.0"),
-            blocked: {
-              version: "2.0.0",
-              label: "2.0.0",
-              reasons: ["requires bb >= 9"],
+            id: "theme-toggle",
+            outcome: "current",
+            installed: version("0.2.2"),
+            rangeUpgrade: {
+              currentRange: "^0.2.0",
+              range: ">=0.2.0 <0.4.0",
+              basis: "catalog",
+              candidate: version("0.3.0"),
+              breaking: true,
+              reasons: [],
             },
           },
           {
-            id: "e",
-            outcome: "unavailable",
-            installed: version("1.0.0"),
-            detail: "registry offline",
+            id: "genui",
+            outcome: "current",
+            installed: version("0.1.0"),
+            rangeUpgrade: {
+              currentRange: "^0.1.0",
+              range: "^0.3.1",
+              basis: "release",
+              candidate: version("0.3.1"),
+              breaking: true,
+              reasons: ["requires bb >=9.0.0, running bb is 1.0.0"],
+            },
           },
         ],
       }),
@@ -92,13 +89,13 @@ describe("bb plugin update commands", () => {
     await runCommand(["plugin", "outdated"], register);
 
     const output = collectLogPayloads(vi.mocked(console.log)).join("\n");
-    expect(output).toContain("update available");
-    expect(output).toContain("pinned");
-    expect(output).toContain("2.0.0: requires bb >= 9");
+    expect(output).toContain("current · 0.3.0 outside range");
     expect(output).toContain(
-      "incompatible [dev build: engines.bb not enforced]",
+      "theme-toggle: 0.3.0 is outside your saved range ^0.2.0; its marketplace now lists >=0.2.0 <0.4.0. It may include breaking changes. Review it with `bb plugin update theme-toggle --range '>=0.2.0 <0.4.0'`.",
     );
-    expect(output).toContain("unavailable");
+    expect(output).toContain(
+      "genui: 0.3.1 is outside your saved range ^0.1.0, but it does not run on this bb: requires bb >=9.0.0, running bb is 1.0.0.",
+    );
   });
 
   it("outdated --json prints the parsed results", async () => {
@@ -116,31 +113,6 @@ describe("bb plugin update commands", () => {
     expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
       JSON.stringify(results, null, 2),
     ]);
-  });
-
-  it("source renders resolved source and activation history", async () => {
-    vi.mocked(fetch).mockResolvedValueOnce(
-      Response.json({
-        requested: "npm:notes@^1",
-        resolved: "1.2.0",
-        integrity: "sha512-test",
-        registry: "https://registry.npmjs.org",
-        engines: { bb: ">=0.9", bbPluginSdk: "^0.2.0" },
-        installedAt: 1_752_300_000_000,
-        history: [
-          { version: "1.2.0", activatedAt: 1_752_300_000_000 },
-          { version: "1.1.0", activatedAt: 1_752_200_000_000 },
-        ],
-      }),
-    );
-
-    await runCommand(["plugin", "source", "notes"], register);
-
-    const output = collectLogPayloads(vi.mocked(console.log)).join("\n");
-    expect(output).toContain("requested: npm:notes@^1");
-    expect(output).toContain("resolved: 1.2.0");
-    expect(output).toContain("engines.bbPluginSdk: ^0.2.0");
-    expect(output).toContain("1.1.0");
   });
 
   it("source --json prints the shared source contract", async () => {
@@ -327,6 +299,56 @@ describe("bb plugin update commands", () => {
     expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toEqual({});
   });
 
+  it("--range applies only the reviewed out-of-range release, and --all leaves it alone", async () => {
+    const fetchMock = vi.mocked(fetch);
+    const checked = {
+      results: [
+        {
+          id: "notes",
+          outcome: "current",
+          installed: version("1.4.0"),
+          rangeUpgrade: {
+            currentRange: "^1.0.0",
+            range: "^2.0.0",
+            basis: "release",
+            candidate: version("2.0.0"),
+            breaking: true,
+            reasons: [],
+          },
+        },
+      ],
+    };
+    fetchMock.mockResolvedValueOnce(Response.json(checked));
+    await runCommand(["plugin", "update", "--all", "--yes"], register);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(collectLogPayloads(vi.mocked(console.log)).join("\n")).toContain(
+      "Review it with `bb plugin update notes --range '^2.0.0'`",
+    );
+
+    vi.clearAllMocks();
+    fetchMock
+      .mockResolvedValueOnce(Response.json(checked))
+      .mockResolvedValueOnce(
+        Response.json({
+          applied: true,
+          from: version("1.4.0"),
+          to: version("2.0.0"),
+          outcome: "updated",
+        }),
+      );
+    await runCommand(
+      ["plugin", "update", "notes", "--range", "^2.0.0", "--yes"],
+      register,
+    );
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({
+      range: "^2.0.0",
+      expectedVersion: "2.0.0",
+    });
+    expect(collectLogPayloads(vi.mocked(console.log)).join("\n")).toContain(
+      "notes: now follows ^2.0.0; updated and activated 1.4.0 → 2.0.0.",
+    );
+  });
+
   it("renders a rolled-back server result", async () => {
     vi.mocked(fetch)
       .mockResolvedValueOnce(
@@ -352,10 +374,15 @@ describe("bb plugin update commands", () => {
         }),
       );
 
-    await runCommand(["plugin", "update", "notes", "--yes"], register);
+    await expect(
+      runCommand(["plugin", "update", "notes", "--yes"], register),
+    ).rejects.toThrow("process.exit:1");
 
     expect(collectLogPayloads(vi.mocked(console.log)).join("\n")).toContain(
       "notes: rolled-back — activation failed; restored 1",
+    );
+    expect(console.error).toHaveBeenCalledWith(
+      "Error: The update of notes failed to start and was rolled back to the previous version.",
     );
   });
 
@@ -383,7 +410,7 @@ describe("bb plugin update commands", () => {
       runCommand(["plugin", "update", "notes", "--yes"], register),
     ).rejects.toThrow("process.exit:1");
     expect(vi.mocked(console.error)).toHaveBeenCalledWith(
-      "signature verification failed",
+      "Error: signature verification failed",
     );
 
     vi.clearAllMocks();
@@ -400,7 +427,7 @@ describe("bb plugin update commands", () => {
       runCommand(["plugin", "update", "notes"], register),
     ).rejects.toThrow("process.exit:1");
     expect(vi.mocked(console.error)).toHaveBeenCalledWith(
-      "Refusing to update without confirmation — re-run with --yes.",
+      "Error: Refusing to update without confirmation — re-run with --yes.",
     );
   });
 

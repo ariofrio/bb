@@ -1,7 +1,6 @@
 import { MutationObserver, type QueryClient } from "@tanstack/react-query";
 import type { ThreadQueuedMessage } from "@bb/domain";
 import type {
-  ExistingThreadExecutionInputSources,
   ThreadResponse,
   ThreadTimelineResponse,
 } from "@bb/server-contract";
@@ -23,13 +22,11 @@ import {
 } from "../queries/query-keys";
 import {
   cancelThreadPlanMutationOptions,
-  clearThreadGoalMutationOptions,
   createThreadMutationOptions,
   deleteThreadQueuedMessageMutationOptions,
   editThreadMessageMutationOptions,
   sendThreadMessageMutationOptions,
   sendThreadQueuedMessageMutationOptions,
-  setThreadQueuedMessageGroupBoundaryMutationOptions,
 } from "./thread-runtime-mutations";
 
 vi.mock("@/lib/sdk", async (importOriginal) => {
@@ -99,6 +96,7 @@ function makeThreadResponse(
       displayStatus: "pending",
     },
     canSpawnChild: false,
+    failedTurn: null,
     queuedMessageCount: 1,
     ...thread,
   });
@@ -111,29 +109,24 @@ function makeBannerTimeline(): ThreadTimelineResponse {
       providerId: "codex",
       prompt: "Plan the work",
     },
-    goal: {
-      sourceSeq: 1,
-      updatedAt: 100,
-      objective: "Finish the work",
-      status: "active",
-      tokenBudget: null,
-      tokensUsed: 100,
-      timeUsedSeconds: 10,
+    extensionStates: {
+      "provider-codex/goal": {
+        objective: "Finish the work",
+        status: "active",
+        tokenBudget: null,
+        tokensUsed: 100,
+        timeUsedSeconds: 10,
+      },
     },
   });
 }
 
-const executionInputSources = {
-  model: "explicit",
-  serviceTier: "client-preference",
-  reasoningLevel: "explicit",
-  permissionMode: "client-preference",
-} satisfies ExistingThreadExecutionInputSources;
-
 beforeEach(() => {
   vi.mocked(wsManager.getConnectionState).mockReturnValue("connected");
-  vi.mocked(sdk.threads.cancelPlan).mockResolvedValue({ ok: true });
-  vi.mocked(sdk.threads.clearGoal).mockResolvedValue({ ok: true });
+  vi.mocked(sdk.threads.cancelPlan).mockResolvedValue({
+    ok: true,
+    progress: "complete",
+  });
   vi.mocked(sdk.threads.editMessage).mockResolvedValue({
     ok: true,
     operationId: "edit-op-1",
@@ -142,9 +135,13 @@ beforeEach(() => {
   vi.mocked(sdk.threads.send).mockResolvedValue({
     ok: true,
     delivery: "sent",
+    messageSequence: 1,
   });
   vi.mocked(sdk.threads.spawn).mockResolvedValue(makeThreadResponse());
-  vi.mocked(sdk.threads.queuedMessages.delete).mockResolvedValue({ ok: true });
+  vi.mocked(sdk.threads.queuedMessages.delete).mockResolvedValue({
+    ok: true,
+    progress: "complete",
+  });
   vi.mocked(sdk.threads.queuedMessages.list).mockResolvedValue([
     makeQueuedMessage(),
   ]);
@@ -245,76 +242,69 @@ describe("thread runtime mutations", () => {
     );
   });
 
-  it.each([
-    ["Plan", cancelThreadPlanMutationOptions, () => sdk.threads.cancelPlan],
-    ["Goal", clearThreadGoalMutationOptions, () => sdk.threads.clearGoal],
-  ] as const)(
-    "invalidates persisted banner state only after successful %s cancellation",
-    async (_label, mutationOptionsFor, getSdkMethod) => {
-      const queryClient = createTestQueryClient();
-      const invalidateQueries = vi.spyOn(queryClient, "invalidateQueries");
-      const cancellation = createDeferredPromise<{ ok: true }>();
-      vi.mocked(getSdkMethod()).mockReturnValueOnce(cancellation.promise);
-      queryClient.setQueryData(
+  it("invalidates persisted banner state only after successful Plan cancellation", async () => {
+    const getSdkMethod = () => sdk.threads.cancelPlan;
+    const queryClient = createTestQueryClient();
+    const invalidateQueries = vi.spyOn(queryClient, "invalidateQueries");
+    const cancellation = createDeferredPromise<{
+      ok: true;
+      progress: "complete" | "in-progress";
+    }>();
+    vi.mocked(getSdkMethod()).mockReturnValueOnce(cancellation.promise);
+    queryClient.setQueryData(
+      threadTimelineQueryKey("thread-1"),
+      makeBannerTimeline(),
+    );
+    const mutation = new MutationObserver(
+      queryClient,
+      cancelThreadPlanMutationOptions(queryClient),
+    );
+
+    const cancellationPromise = mutation.mutate("thread-1");
+    await vi.waitFor(() => expect(getSdkMethod()).toHaveBeenCalledOnce());
+    expect(
+      queryClient.getQueryData<ThreadTimelineResponse>(
         threadTimelineQueryKey("thread-1"),
-        makeBannerTimeline(),
-      );
-      const mutation = new MutationObserver(
-        queryClient,
-        mutationOptionsFor(queryClient),
-      );
+      ),
+    ).toMatchObject({
+      activePromptMode: { mode: "plan" },
+      extensionStates: { "provider-codex/goal": { status: "active" } },
+    });
 
-      const cancellationPromise = mutation.mutate("thread-1");
-      await vi.waitFor(() => expect(getSdkMethod()).toHaveBeenCalledOnce());
-      expect(
-        queryClient.getQueryData<ThreadTimelineResponse>(
-          threadTimelineQueryKey("thread-1"),
-        ),
-      ).toMatchObject({
-        activePromptMode: { mode: "plan" },
-        goal: { status: "active" },
-      });
-
-      cancellation.resolve({ ok: true });
-      await cancellationPromise;
-      expect(getSdkMethod()).toHaveBeenCalledWith({ threadId: "thread-1" });
-      expect(invalidateQueries).toHaveBeenCalled();
-      const timelineAfterSuccess =
-        queryClient.getQueryData<ThreadTimelineResponse>(
-          threadTimelineQueryKey("thread-1"),
-        );
-      if (_label === "Plan") {
-        expect(timelineAfterSuccess?.activePromptMode).toBeNull();
-        expect(timelineAfterSuccess?.goal).toMatchObject({ status: "active" });
-      } else {
-        expect(timelineAfterSuccess?.activePromptMode).toMatchObject({
-          mode: "plan",
-        });
-        expect(timelineAfterSuccess?.goal).toBeNull();
-      }
-
-      invalidateQueries.mockClear();
-      queryClient.setQueryData(
+    cancellation.resolve({ ok: true, progress: "complete" });
+    await cancellationPromise;
+    expect(getSdkMethod()).toHaveBeenCalledWith({ threadId: "thread-1" });
+    expect(invalidateQueries).toHaveBeenCalled();
+    const timelineAfterSuccess =
+      queryClient.getQueryData<ThreadTimelineResponse>(
         threadTimelineQueryKey("thread-1"),
-        makeBannerTimeline(),
       );
-      vi.mocked(getSdkMethod()).mockRejectedValueOnce(
-        new Error("provider rejected cancellation"),
-      );
-      await expect(mutation.mutate("thread-1")).rejects.toThrow(
-        "provider rejected cancellation",
-      );
-      expect(invalidateQueries).not.toHaveBeenCalled();
-      expect(
-        queryClient.getQueryData<ThreadTimelineResponse>(
-          threadTimelineQueryKey("thread-1"),
-        ),
-      ).toMatchObject({
-        activePromptMode: { mode: "plan" },
-        goal: { status: "active" },
-      });
-    },
-  );
+    expect(timelineAfterSuccess?.activePromptMode).toBeNull();
+    expect(timelineAfterSuccess?.extensionStates).toMatchObject({
+      "provider-codex/goal": { status: "active" },
+    });
+
+    invalidateQueries.mockClear();
+    queryClient.setQueryData(
+      threadTimelineQueryKey("thread-1"),
+      makeBannerTimeline(),
+    );
+    vi.mocked(getSdkMethod()).mockRejectedValueOnce(
+      new Error("provider rejected cancellation"),
+    );
+    await expect(mutation.mutate("thread-1")).rejects.toThrow(
+      "provider rejected cancellation",
+    );
+    expect(invalidateQueries).not.toHaveBeenCalled();
+    expect(
+      queryClient.getQueryData<ThreadTimelineResponse>(
+        threadTimelineQueryKey("thread-1"),
+      ),
+    ).toMatchObject({
+      activePromptMode: { mode: "plan" },
+      extensionStates: { "provider-codex/goal": { status: "active" } },
+    });
+  });
 
   it("notifies composer submission only after the server accepts a message", async () => {
     const queryClient = createTestQueryClient();
@@ -343,47 +333,6 @@ describe("thread runtime mutations", () => {
     }
   });
 
-  it("forwards execution input sources when sending a thread message", async () => {
-    const queryClient = createTestQueryClient();
-    const mutation = new MutationObserver(
-      queryClient,
-      sendThreadMessageMutationOptions(queryClient),
-    );
-
-    await mutation.mutate({
-      id: "thread-1",
-      mode: "auto",
-      input: [{ type: "text", text: "Run this", mentions: [] }],
-      executionInputSources,
-    });
-
-    expect(sdk.threads.send).toHaveBeenCalledWith(
-      expect.objectContaining({
-        executionInputSources,
-        threadId: "thread-1",
-      }),
-    );
-  });
-
-  it("forwards compactFirst when sending a thread message", async () => {
-    const queryClient = createTestQueryClient();
-    const mutation = new MutationObserver(
-      queryClient,
-      sendThreadMessageMutationOptions(queryClient),
-    );
-
-    await mutation.mutate({
-      id: "thread-1",
-      mode: "queue-if-active",
-      input: [{ type: "text", text: "Resume", mentions: [] }],
-      compactFirst: true,
-    });
-
-    expect(sdk.threads.send).toHaveBeenCalledWith(
-      expect.objectContaining({ compactFirst: true, threadId: "thread-1" }),
-    );
-  });
-
   it("restores a queued-row steer when provisioning keeps it queued", async () => {
     const queuedMessage = makeQueuedMessage({
       waitingOn: { kind: "thread-busy" },
@@ -407,6 +356,7 @@ describe("thread runtime mutations", () => {
         status: "starting",
         runtime: {
           displayStatus: "provisioning",
+          failure: null,
         },
       }),
     );
@@ -471,25 +421,5 @@ describe("thread runtime mutations", () => {
         )
         ?.map((queuedMessage) => queuedMessage.id),
     ).toEqual(["qmsg-2"]);
-  });
-
-  it("sets the queued-message group boundary through the API", async () => {
-    const queryClient = createTestQueryClient();
-    const mutation = new MutationObserver(
-      queryClient,
-      setThreadQueuedMessageGroupBoundaryMutationOptions(queryClient),
-    );
-
-    await mutation.mutate({
-      id: "thread-1",
-      expectedGroupedPrefixQueuedMessageIds: ["qmsg-1", "qmsg-2"],
-      groupBoundaryQueuedMessageId: "qmsg-2",
-    });
-
-    expect(sdk.threads.queuedMessages.setGroupBoundary).toHaveBeenCalledWith({
-      expectedGroupedPrefixQueuedMessageIds: ["qmsg-1", "qmsg-2"],
-      groupBoundaryQueuedMessageId: "qmsg-2",
-      threadId: "thread-1",
-    });
   });
 });

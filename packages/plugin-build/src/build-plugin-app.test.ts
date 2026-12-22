@@ -1,25 +1,33 @@
 import {
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rm,
   symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { build } from "esbuild";
 import {
   buildPluginApp,
+  hostProvidesPackageVersion,
   sharedUiRuntimeModuleFor,
   runtimeShimPlugin,
   RUNTIME_SLOT_BY_SPECIFIER,
 } from "./build-plugin-app.js";
-import { RUNTIME_EXPORT_MANIFEST } from "./generated/runtime-export-manifest.generated.js";
+import {
+  RUNTIME_EXPORT_MANIFEST,
+  RUNTIME_PACKAGE_VERSIONS,
+} from "./generated/runtime-export-manifest.generated.js";
 import { buildPluginServer } from "./build-plugin-server.js";
-import { dropHostProvidedTailwind } from "./scope-plugin-utilities.js";
+import {
+  dropAnonymousPluginRootScope,
+  dropHostProvidedTailwind,
+} from "./scope-plugin-utilities.js";
 import { resolvePluginBuildToolchain } from "./toolchain.js";
 
 function testToolchain() {
@@ -123,8 +131,7 @@ describe("plugin app runtime shim", () => {
           `import { twMerge } from "tailwind-merge";`,
           `import { cva } from "class-variance-authority";`,
           `import { Icon } from "@bb/shared-ui/icon";`,
-          `import { useQuestionFormHost } from "@bb/shared-ui/question-form-host";`,
-          `export { clsx, twMerge, cva, Icon, useQuestionFormHost };`,
+          `export { clsx, twMerge, cva, Icon };`,
         ].join("\n"),
         loader: "js",
         resolveDir: dir,
@@ -142,7 +149,6 @@ describe("plugin app runtime shim", () => {
       "tailwindMerge",
       "classVarianceAuthority",
       "sharedUiIcon",
-      "questionFormHost",
     ]) {
       expect(js).toMatch(new RegExp(`runtime\\d*\\.${slot}\\b`));
     }
@@ -151,13 +157,11 @@ describe("plugin app runtime shim", () => {
     const twMergeFn = () => "merged";
     const cvaFn = () => "cva";
     const IconComponent = () => null;
-    const useQuestionFormHost = () => null;
     (globalThis as { __bbPluginRuntime?: unknown }).__bbPluginRuntime = {
       clsx: { default: clsxFn, clsx: clsxFn },
       tailwindMerge: { twMerge: twMergeFn },
       classVarianceAuthority: { cva: cvaFn },
       sharedUiIcon: { Icon: IconComponent, ICON_NAMES: [] },
-      questionFormHost: { useQuestionFormHost },
     };
     try {
       const bundlePath = join(dir, "bundle.mjs");
@@ -170,7 +174,6 @@ describe("plugin app runtime shim", () => {
       expect(loaded.twMerge).toBe(twMergeFn);
       expect(loaded.cva).toBe(cvaFn);
       expect(loaded.Icon).toBe(IconComponent);
-      expect(loaded.useQuestionFormHost).toBe(useQuestionFormHost);
     } finally {
       delete (globalThis as { __bbPluginRuntime?: unknown }).__bbPluginRuntime;
     }
@@ -220,44 +223,6 @@ describe("plugin app runtime shim", () => {
     expect(js).toContain("plugin-owned-icon-map");
   });
 
-  it("shims shared-ui's relative ./question-form-host import to the host's context", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "bb-plugin-question-host-rel-"));
-    tempDirs.push(dir);
-    const sharedUiDir = join(dir, "node_modules", "@bb", "shared-ui");
-    const files: Record<string, string> = {
-      [join(sharedUiDir, "package.json")]: JSON.stringify({
-        name: "@bb/shared-ui",
-        type: "module",
-        exports: {
-          "./question-form": "./src/components/ui/question-form.tsx",
-        },
-      }),
-      [join(sharedUiDir, "src", "components", "ui", "question-form-host.tsx")]:
-        `export function useQuestionFormHost() { return "bundled-default-context"; }\n`,
-      [join(sharedUiDir, "src", "components", "ui", "question-form.tsx")]:
-        `import { useQuestionFormHost } from "./question-form-host";\nexport function QuestionForm() { return useQuestionFormHost(); }\n`,
-      [join(dir, "app.tsx")]:
-        `import { QuestionForm } from "@bb/shared-ui/question-form";\nexport { QuestionForm };\n`,
-    };
-    for (const [filePath, contents] of Object.entries(files)) {
-      await mkdir(dirname(filePath), { recursive: true });
-      await writeFile(filePath, contents);
-    }
-    const result = await build({
-      entryPoints: [join(dir, "app.tsx")],
-      bundle: true,
-      format: "esm",
-      platform: "browser",
-      jsx: "automatic",
-      write: false,
-      logLevel: "silent",
-      plugins: [runtimeShimPlugin()],
-    });
-    const js = result.outputFiles[0]?.text ?? "";
-    expect(js).not.toContain("bundled-default-context");
-    expect(js).toMatch(/runtime\d*\.questionFormHost\b/);
-  });
-
   it("recognizes only shared-ui's own host-backed modules as relative imports", () => {
     const sharedUiComponent =
       "/repo/packages/shared-ui/src/components/ui/empty-state.tsx";
@@ -278,7 +243,7 @@ describe("plugin app runtime shim", () => {
         "./question-form-host",
         "/repo/packages/shared-ui/src/components/ui/question-form.tsx",
       ),
-    ).toBe("@bb/shared-ui/question-form-host");
+    ).toBe(null);
     expect(
       sharedUiRuntimeModuleFor(
         "./voice-input-textarea",
@@ -330,6 +295,7 @@ describe("plugin app runtime shim", () => {
     await writeFile(
       join(dir, "app.css"),
       ".bb71-authored-decoration { text-decoration: underline; }\n" +
+        "[data-bb-plugin-root] .bb71-authored-portal { opacity: 0.75; }\n" +
         "@keyframes bb71-authored-pulse { to { opacity: 0.5; } }\n",
     );
 
@@ -372,6 +338,63 @@ describe("plugin app runtime shim", () => {
       css.lastIndexOf("@layer utilities{"),
     );
     expect(css).toContain("@keyframes bb71-authored-pulse");
+
+    const ownedCss = dropAnonymousPluginRootScope(css);
+    expect(ownedCss).not.toContain(
+      "[data-bb-plugin-root]:not([data-bb-plugin])",
+    );
+    expect(ownedCss).toContain(
+      String.raw`:where([data-bb-plugin=css-fixture]) .flex-col`,
+    );
+    expect(ownedCss).toContain(
+      "[data-bb-plugin-root] .bb71-authored-portal{opacity:.75}",
+    );
+  });
+
+  it("warns when the built app renders plugin roots without a plugin id", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bb-plugin-roots-"));
+    tempDirs.push(dir);
+    await writeFile(
+      join(dir, "package.json"),
+      JSON.stringify({
+        name: "bb-plugin-roots",
+        version: "0.0.0",
+        bb: {
+          name: "Roots fixture",
+          description: "Verifies plugin root warnings.",
+          branding: { icon: "Paintbrush" },
+          server: "./server.ts",
+          app: "./app.ts",
+        },
+      }),
+    );
+    await writeFile(
+      join(dir, "server.ts"),
+      "export default function plugin() {}\n",
+    );
+    const build = async (source: string) => {
+      await writeFile(join(dir, "app.ts"), source);
+      return (await buildPluginApp(dir, "0.9.0-test", await testToolchain()))
+        .migrationWarnings;
+    };
+    const current =
+      "declare const __BB_PLUGIN_ID__: string | undefined;\n" +
+      "export function usePortalScopeProps() {\n" +
+      '  const pluginId = typeof __BB_PLUGIN_ID__ === "string" ? __BB_PLUGIN_ID__ : undefined;\n' +
+      '  return { "data-bb-portaled-overlay": "", "data-bb-plugin-root": "", ...(pluginId !== undefined ? { "data-bb-plugin": pluginId } : {}) };\n' +
+      "}\n";
+    const preStamp =
+      "export function usePortalScopeProps() {\n" +
+      '  return { "data-bb-portaled-overlay": "", "data-bb-plugin-root": "" };\n' +
+      "}\n";
+    expect(await build("export const value = 1;\n")).toEqual([]);
+    expect(await build(current)).toEqual([]);
+    const warnings = await build(preStamp);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(
+      "sets data-bb-plugin-root without data-bb-plugin 1 time(s)",
+    );
+    expect(warnings[0]).toContain('data-bb-plugin="roots"');
   });
 
   it("builds retired tab registrations alongside retired hooks and returns migration warnings", async () => {
@@ -409,7 +432,7 @@ describe("plugin app runtime shim", () => {
       dir,
       "0.9.0-test",
       await testToolchain(),
-      { minify: true },
+      { minify: true, hostProvidedZod: false },
     );
     const warnings = result.migrationWarnings;
     expect(await readFile(result.jsPath, "utf8")).toContain(
@@ -471,7 +494,7 @@ describe("plugin app runtime shim", () => {
 
     expect(app.migrationWarnings).toEqual([
       expect.stringContaining(
-        'environments.diffFiles is retired from the bb SDK typings and keeps working only for existing plugins. Read through the Git plugin instead: bb.sdk.plugins.callRpc({ pluginId: "bb--git", method: "files"',
+        'environments.diffFiles is retired from the bb SDK typings and keeps working only for existing plugins. Use the Git plugin instead: bb.sdk.plugins.callRpc({ pluginId: "bb--git", method: "files"',
       ),
     ]);
     expect(server.migrationWarnings).toEqual([
@@ -535,6 +558,70 @@ describe("plugin app runtime shim", () => {
     ]);
   });
 
+  it("uses a versioned slot only when the host has the plugin's major and is not older", () => {
+    expect(hostProvidesPackageVersion("4.6.5", "4.6.5")).toBe(true);
+    expect(hostProvidesPackageVersion("4.6.5", "4.6.1")).toBe(true);
+    expect(hostProvidesPackageVersion("4.6.5", "4.2.9")).toBe(true);
+    expect(hostProvidesPackageVersion("4.6.5", "4.6.6")).toBe(false);
+    expect(hostProvidesPackageVersion("4.6.5", "4.7.0")).toBe(false);
+    expect(hostProvidesPackageVersion("4.6.5", "3.25.0")).toBe(false);
+    expect(hostProvidesPackageVersion("4.6.5", "5.0.0")).toBe(false);
+    expect(hostProvidesPackageVersion("4.6.5", "4.6.5-beta.1")).toBe(false);
+  });
+
+  it("shims zod only in host builds, and only for an installed zod the host provides", async () => {
+    const hostZod = RUNTIME_PACKAGE_VERSIONS.zod;
+    if (hostZod === undefined) throw new Error("no host zod version");
+    const [major] = hostZod.split(".");
+    const bundleWithZod = async (version: string, hostProvidedZod = true) => {
+      const dir = await mkdtemp(join(tmpdir(), "bb-plugin-zod-"));
+      tempDirs.push(dir);
+      const zodDir = join(dir, "node_modules", "zod");
+      await mkdir(zodDir, { recursive: true });
+      await writeFile(
+        join(zodDir, "package.json"),
+        JSON.stringify({
+          name: "zod",
+          version,
+          type: "module",
+          main: "index.js",
+        }),
+      );
+      await writeFile(
+        join(zodDir, "index.js"),
+        'export const z = "plugin-installed-zod";\n',
+      );
+      const result = await build({
+        stdin: {
+          contents: 'import { z } from "zod";\nexport { z };\n',
+          loader: "js",
+          resolveDir: dir,
+        },
+        bundle: true,
+        format: "esm",
+        platform: "browser",
+        write: false,
+        logLevel: "silent",
+        plugins: [runtimeShimPlugin(undefined, { hostProvidedZod })],
+      });
+      return result.outputFiles[0]?.text ?? "";
+    };
+
+    const shared = await bundleWithZod(hostZod);
+    expect(shared).toMatch(/runtime\d*\.zod\b/);
+    expect(shared).not.toContain("plugin-installed-zod");
+
+    const published = await bundleWithZod(hostZod, false);
+    expect(published).toContain("plugin-installed-zod");
+    expect(published).not.toMatch(/runtime\d*\.zod\b/);
+
+    for (const version of [`${Number(major) + 1}.0.0`, `${major}.999.0`]) {
+      const bundled = await bundleWithZod(version);
+      expect(bundled, version).toContain("plugin-installed-zod");
+      expect(bundled, version).not.toMatch(/runtime\d*\.zod\b/);
+    }
+  });
+
   it("records in app.meta.json the runtime slots the bundle imports", async () => {
     const dir = await mkdtemp(join(tmpdir(), "bb-plugin-runtime-slots-"));
     tempDirs.push(dir);
@@ -580,6 +667,229 @@ describe("plugin app runtime shim", () => {
       "pierreDiffs",
       "pierreDiffsReact",
     ]);
+  });
+
+  async function writeSplitFixture(dir: string, lazy: boolean): Promise<void> {
+    await writeFile(
+      join(dir, "package.json"),
+      JSON.stringify({
+        name: "bb-plugin-split-fixture",
+        version: "0.0.0",
+        bb: {
+          name: "Split fixture",
+          description: "Loads a surface from a chunk.",
+          branding: { icon: "Zap" },
+          server: "./server.ts",
+          app: "./app.tsx",
+        },
+      }),
+    );
+    await writeFile(
+      join(dir, "server.ts"),
+      "export default function plugin() {}\n",
+    );
+    await writeFile(
+      join(dir, "app.tsx"),
+      [
+        'import clsx from "clsx";',
+        lazy
+          ? 'export const loadPanel = () => import("./panel");'
+          : 'export { Panel as loadPanel } from "./panel";',
+        'export default function App() { return clsx("entry"); }',
+        "",
+      ].join("\n"),
+    );
+    await writeFile(
+      join(dir, "panel.tsx"),
+      [
+        'import { parsePatchFiles } from "@pierre/diffs";',
+        'import "./panel.css";',
+        'export const PANEL_MARKER = "panel-chunk-code";',
+        'export function Panel() { return parsePatchFiles("x"); }',
+        "",
+      ].join("\n"),
+    );
+    await writeFile(
+      join(dir, "panel.css"),
+      ".panel-only-rule { color: red; }\n",
+    );
+  }
+
+  it("splits a dynamic import into a chunk whose host slots start loading with the import", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bb-plugin-split-"));
+    tempDirs.push(dir);
+    await writeSplitFixture(dir, true);
+
+    const { jsPath, cssPath, metaPath, chunkPaths } = await buildPluginApp(
+      dir,
+      "0.9.0-test",
+      await testToolchain(),
+    );
+
+    const meta = JSON.parse(await readFile(metaPath, "utf8"));
+    expect(chunkPaths.length).toBeGreaterThan(0);
+    expect(meta.artifactFormatVersion).toBe(2);
+    expect(meta.chunks).toEqual(
+      chunkPaths.map((path) =>
+        relative(join(dir, "dist"), path).split(sep).join("/"),
+      ),
+    );
+    expect(meta.runtimeSlots).toEqual(["clsx"]);
+    expect(meta.chunkRuntimeSlots).toEqual(["pierreDiffs"]);
+    expect(await readFile(jsPath, "utf8")).not.toContain("panel-chunk-code");
+    const chunkSources = await Promise.all(
+      chunkPaths.map((path) => readFile(path, "utf8")),
+    );
+    expect(chunkSources.join("\n")).toContain("panel-chunk-code");
+    expect(await readFile(cssPath, "utf8")).toContain("panel-only-rule");
+    expect(
+      (await readdir(join(dir, "dist", "chunks"))).filter((file) =>
+        file.endsWith(".css"),
+      ),
+    ).toEqual([]);
+
+    const loaded: string[] = [];
+    const runtime: Record<string, unknown> = {
+      clsx: { default: (...names: string[]) => names.join(" ") },
+      async loadRuntimeSlot(slot: string) {
+        loaded.push(slot);
+        runtime[slot] = {
+          parsePatchFiles: (patch: string) => `parsed:${patch}`,
+        };
+      },
+    };
+    const host = globalThis as { __bbPluginRuntime?: unknown };
+    const previous = host.__bbPluginRuntime;
+    host.__bbPluginRuntime = runtime;
+    try {
+      const entry = await import(pathToFileURL(jsPath).href);
+      expect(entry.default()).toBe("entry");
+      expect(loaded).toEqual([]);
+      const loading = entry.loadPanel();
+      expect(loaded).toEqual(["pierreDiffs"]);
+      const panel = await loading;
+      expect(panel.Panel()).toBe("parsed:x");
+      expect(loaded).toEqual(["pierreDiffs"]);
+    } finally {
+      host.__bbPluginRuntime = previous;
+    }
+  });
+
+  it("starts a nested chunk's host slots when another chunk imports it", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bb-plugin-split-nested-"));
+    tempDirs.push(dir);
+    await writeFile(
+      join(dir, "package.json"),
+      JSON.stringify({
+        name: "bb-plugin-split-nested-fixture",
+        version: "0.0.0",
+        bb: {
+          name: "Nested split fixture",
+          description: "Loads a chunk from a chunk.",
+          branding: { icon: "Zap" },
+          server: "./server.ts",
+          app: "./app.tsx",
+        },
+      }),
+    );
+    await writeFile(
+      join(dir, "server.ts"),
+      "export default function plugin() {}\n",
+    );
+    await writeFile(
+      join(dir, "app.tsx"),
+      [
+        'export const loadOuter = () => import("./outer");',
+        "export default function App() { return null; }",
+        "",
+      ].join("\n"),
+    );
+    await writeFile(
+      join(dir, "outer.tsx"),
+      'export const loadInner = () => import("./inner");\n',
+    );
+    await writeFile(
+      join(dir, "inner.tsx"),
+      [
+        'import { parsePatchFiles } from "@pierre/diffs";',
+        'export const inner = () => parsePatchFiles("y");',
+        "",
+      ].join("\n"),
+    );
+
+    const { jsPath } = await buildPluginApp(
+      dir,
+      "0.9.0-test",
+      await testToolchain(),
+    );
+
+    const loaded: string[] = [];
+    const runtime: Record<string, unknown> = {
+      async loadRuntimeSlot(slot: string) {
+        loaded.push(slot);
+        runtime[slot] = {
+          parsePatchFiles: (patch: string) => `parsed:${patch}`,
+        };
+      },
+    };
+    const host = globalThis as { __bbPluginRuntime?: unknown };
+    const previous = host.__bbPluginRuntime;
+    host.__bbPluginRuntime = runtime;
+    try {
+      const entry = await import(pathToFileURL(jsPath).href);
+      const outer = await entry.loadOuter();
+      expect(loaded).toEqual([]);
+      const loadingInner = outer.loadInner();
+      expect(loaded).toEqual(["pierreDiffs"]);
+      expect((await loadingInner).inner()).toBe("parsed:y");
+    } finally {
+      host.__bbPluginRuntime = previous;
+    }
+  });
+
+  it("lets concurrent builds of one plugin place the same chunks", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bb-plugin-split-concurrent-"));
+    tempDirs.push(dir);
+    await writeSplitFixture(dir, true);
+    const toolchain = await testToolchain();
+
+    const builds = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        buildPluginApp(dir, "0.9.0-test", toolchain),
+      ),
+    );
+
+    const meta = JSON.parse(await readFile(builds[0]!.metaPath, "utf8"));
+    expect(meta.chunks.length).toBeGreaterThan(0);
+    expect(
+      (await readdir(join(dir, "dist", "chunks")))
+        .map((file) => `chunks/${file}`)
+        .sort(),
+    ).toEqual(meta.chunks);
+    expect(
+      (await readdir(join(dir, "dist"))).filter((file) =>
+        file.startsWith(".stage-"),
+      ),
+    ).toEqual([]);
+  });
+
+  it("removes the chunks of a previous build when a rebuild emits none", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bb-plugin-split-rebuild-"));
+    tempDirs.push(dir);
+    await writeSplitFixture(dir, true);
+    const toolchain = await testToolchain();
+    const first = await buildPluginApp(dir, "0.9.0-test", toolchain);
+    expect(first.chunkPaths.length).toBeGreaterThan(0);
+
+    await writeSplitFixture(dir, false);
+    const second = await buildPluginApp(dir, "0.9.0-test", toolchain);
+
+    expect(second.chunkPaths).toEqual([]);
+    await expect(readdir(join(dir, "dist", "chunks"))).rejects.toThrow();
+    const meta = JSON.parse(await readFile(second.metaPath, "utf8"));
+    expect(meta.chunks).toBeUndefined();
+    expect(meta.artifactFormatVersion).toBe(1);
+    expect(meta.runtimeSlots).toEqual(["clsx", "pierreDiffs"]);
   });
 
   it("emits Tailwind rules the host provides, which dropHostProvidedTailwind removes", async () => {
@@ -679,6 +989,7 @@ describe("plugin app runtime shim", () => {
 
     const readable = await buildPluginApp(dir, "0.9.0-test", toolchain, {
       minify: false,
+      hostProvidedZod: false,
     });
     const readableJs = await readFile(readable.jsPath, "utf8");
     const readableCss = await readFile(readable.cssPath, "utf8");

@@ -194,15 +194,17 @@ export async function inspectSourceCheckout(
     await git(args, ["rev-list", "--count", `${upstreamRef}..HEAD`]),
   );
   const behind = Number(
-    await git(args, [
-      "rev-list",
-      "--count",
-      `${args.running}..${upstreamRef}`,
-    ]),
+    await git(args, ["rev-list", "--count", `${args.running}..${upstreamRef}`]),
   );
   if (!Number.isInteger(behind) || behind === 0) {
     return { blocked: localBlock, current, incoming: null };
   }
+  const incomingCommitTimes = (
+    await git(args, ["log", "--format=%ct", `${args.running}..${upstreamRef}`])
+  )
+    .split("\n")
+    .map(Number)
+    .filter(Number.isInteger);
   const subjects = (
     await git(args, [
       "log",
@@ -224,6 +226,9 @@ export async function inspectSourceCheckout(
         : null),
     current,
     incoming: {
+      behindSince: new Date(
+        Math.min(...incomingCommitTimes) * 1000,
+      ).toISOString(),
       commit: upstream,
       commitCount: behind,
       subjects,

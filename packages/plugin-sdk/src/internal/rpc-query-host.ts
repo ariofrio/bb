@@ -3,7 +3,7 @@ import type {
   ExperimentalRpcKeyedValue,
 } from "../rpc-contract.js";
 import { experimental_PluginRpcCallError } from "../rpc-contract.js";
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useIsFetching, type QueryClient } from "@tanstack/react-query";
 import {
   invalidateTags,
@@ -36,7 +36,12 @@ import type {
 export interface RpcQueryHost {
   pluginId: string | null;
   queryClient: QueryClient;
-  call(pluginId: string, method: string, input: JsonValue): Promise<unknown>;
+  call(
+    pluginId: string,
+    method: string,
+    input: JsonValue,
+    signal?: AbortSignal,
+  ): Promise<unknown>;
   subscribe(pluginId: string): () => void;
   watch?(
     pluginId: string,
@@ -110,10 +115,11 @@ async function callRpc(
   contract: PluginRpcContract,
   method: string,
   input: JsonValue,
+  signal?: AbortSignal,
 ): Promise<RpcResponse> {
   let raw: unknown;
   try {
-    raw = await host.call(pluginId, method, input);
+    raw = await host.call(pluginId, method, input, signal);
   } catch (error) {
     throw experimental_PluginRpcCallError.from(error);
   }
@@ -141,6 +147,40 @@ async function callRpc(
   };
 }
 
+// The same deadline the bb SDK and CLI give every request. Invalidations that
+// arrive during a tagged read wait for it to settle, so a read whose response
+// never arrives would otherwise keep its query stale until the page reloads.
+export const RPC_READ_TIMEOUT_MS = 75_000;
+
+async function readRpc(
+  host: RpcQueryHost,
+  pluginId: string,
+  contract: PluginRpcContract,
+  method: string,
+  input: JsonValue,
+): Promise<RpcResponse> {
+  const deadline = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const error = new experimental_PluginRpcCallError({
+        code: "transport_error",
+        message: `rpc "${method}" got no response within ${RPC_READ_TIMEOUT_MS / 1000} seconds`,
+      });
+      deadline.abort(error);
+      reject(error);
+    }, RPC_READ_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([
+      callRpc(host, pluginId, contract, method, input, deadline.signal),
+      timedOut,
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function resolvePluginId(
   host: RpcQueryHost,
   pluginId: string | undefined,
@@ -158,6 +198,18 @@ const tagsOf = (data: RpcResponse) => [
   ...data.tags,
   ...Object.values(data.keyTags).flat(),
 ];
+function useParsedRpcInput(input: unknown): JsonValue {
+  const identity = JSON.stringify(input ?? null);
+  const [parsed, setParsed] = useState(() => ({
+    identity,
+    value: jsonValueSchema.parse(input ?? null),
+  }));
+  if (parsed.identity === identity) return parsed.value;
+  const next = { identity, value: jsonValueSchema.parse(input ?? null) };
+  setParsed(next);
+  return next.value;
+}
+
 const owners = new WeakMap<
   QueryClient,
   Map<string, ReturnType<typeof createTaggedKeyedQueryOwner<JsonValue>>>
@@ -178,8 +230,11 @@ export function createRpcQueryHooks(useHost: () => RpcQueryHost) {
   ) => {
     const host = useHost();
     const pluginId = resolvePluginId(host, options.pluginId);
-    const input = jsonValueSchema.parse(options.input ?? null);
-    const queryKey = rpcQueryKey(pluginId, options.method, input);
+    const input = useParsedRpcInput(options.input);
+    const queryKey = useMemo(
+      () => rpcQueryKey(pluginId, options.method, input),
+      [input, options.method, pluginId],
+    );
     useSubscription(host, pluginId, options.enabled ?? true);
     const watchIdentity = canonicalPluginReadInput(input);
     useEffect(() => {
@@ -198,26 +253,35 @@ export function createRpcQueryHooks(useHost: () => RpcQueryHost) {
         }),
         queryFn: () =>
           runTaggedRead(host.queryClient, queryKey, async () =>
-            callRpc(host, pluginId, options.contract, options.method, input),
+            readRpc(host, pluginId, options.contract, options.method, input),
           ),
       },
       host.queryClient,
     );
-    return {
-      data: query.data?.result,
-      error:
-        query.error === null
+    const { refetch: refetchQuery, error: queryError } = query;
+    const refetch = useCallback(async () => {
+      await refetchQuery();
+    }, [refetchQuery]);
+    const error = useMemo(
+      () =>
+        queryError === null
           ? null
           : experimental_PluginRpcCallError.from(
-              query.error,
+              queryError,
               "invalid_response",
             ),
-      isLoading: (options.enabled ?? true) && query.isLoading,
-      isFetching: query.isFetching,
-      refetch: async () => {
-        await query.refetch();
-      },
-    } as ReturnType<PluginSdkApp["experimental_useRpcQuery"]>;
+      [queryError],
+    );
+    const data = query.data?.result;
+    const isLoading = (options.enabled ?? true) && query.isLoading;
+    const isFetching = query.isFetching;
+    return useMemo(
+      () =>
+        ({ data, error, isLoading, isFetching, refetch }) as ReturnType<
+          PluginSdkApp["experimental_useRpcQuery"]
+        >,
+      [data, error, isFetching, isLoading, refetch],
+    );
   };
   function experimental_useRpcKeyedQuery<
     Contract extends PluginRpcContract,
@@ -259,7 +323,7 @@ export function createRpcQueryHooks(useHost: () => RpcQueryHost) {
         scope: pluginTagScope(pluginId),
         collection: keyedCollection(pluginId, options.method),
         read: async (keys) => {
-          const response = await callRpc(
+          const response = await readRpc(
             host,
             pluginId,
             options.contract,
@@ -349,11 +413,15 @@ export function createRpcQueryHooks(useHost: () => RpcQueryHost) {
       },
       [current, keys],
     );
-    return {
-      ...query,
-      refetch,
-      refetchKeys,
-    } as ExperimentalRpcKeyedQueryState<T, Selection>;
+    return useMemo(
+      () =>
+        ({
+          ...query,
+          refetch,
+          refetchKeys,
+        }) as ExperimentalRpcKeyedQueryState<T, Selection>,
+      [query, refetch, refetchKeys],
+    );
   }
   function experimental_useRpcMutation<
     Contract extends PluginRpcContract = PluginRpcContract,

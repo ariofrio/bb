@@ -113,8 +113,8 @@ function setupCatalogHost(
       return resolveSystemExecutionOptions(
         harness.deps,
         environmentId === undefined
-          ? { hostId: host.id, providerId, selectedModel }
-          : { environmentId, providerId, selectedModel },
+          ? { hostId: host.id, providerId, selectedModel, preferCached: "true" }
+          : { environmentId, providerId, selectedModel, preferCached: "true" },
       );
     },
   };
@@ -338,6 +338,31 @@ describe("provider model catalog store", () => {
     });
   });
 
+  it("keeps the service tiers a selected-model probe discovers", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, { id: "host-probe-tiers" });
+      const unknown = modelList("a").map((model) => ({
+        ...model,
+        reasoningDiscovery: "unknown" as const,
+        supportedReasoningEfforts: [],
+        supportedServiceTiers: [],
+      }));
+      host.setAnswer((command) =>
+        catalogAnswer(
+          command.selectedModel
+            ? modelList("a").map((model) => ({
+                ...model,
+                supportedServiceTiers: [{ id: "fast" }],
+              }))
+            : unknown,
+        ),
+      );
+      await host.read("codex");
+      const discovered = (await host.read("codex", undefined, "a")).models[0];
+      expect(discovered?.supportedServiceTiers).toEqual([{ id: "fast" }]);
+    });
+  });
+
   it("applies a selected-model probe that settles after a concurrent full refresh", async () => {
     await withTestHarness(async (harness) => {
       const host = setupCatalogHost(harness, { id: "host-probe-refresh-race" });
@@ -375,6 +400,37 @@ describe("provider model catalog store", () => {
       host.clock.now += 31 * SECOND;
       await host.read("codex", undefined, "a");
       expect(host.listRequests()).toHaveLength(2);
+    });
+  });
+
+  it("probes a model again after its reasoning probe failed", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, { id: "host-probe-failed" });
+      const unknown = modelList("a").map((model) => ({
+        ...model,
+        reasoningDiscovery: "unknown" as const,
+        supportedReasoningEfforts: [],
+      }));
+      let probeFails = true;
+      host.setAnswer((command) =>
+        command.selectedModel === undefined
+          ? catalogAnswer(unknown)
+          : probeFails
+            ? errorAnswer("command_failed")
+            : catalogAnswer(modelList("a")),
+      );
+      const probes = () =>
+        host.listRequests().filter((command) => command.selectedModel === "a");
+      await host.read("codex");
+      await host.read("codex", undefined, "a");
+      probeFails = false;
+      host.clock.now += 10 * SECOND;
+      await host.read("codex", undefined, "a");
+      expect(probes()).toHaveLength(1);
+      host.clock.now += 21 * SECOND;
+      const recovered = await host.read("codex", undefined, "a");
+      expect(recovered.models[0]?.reasoningDiscovery).toBe("known");
+      expect(probes()).toHaveLength(2);
     });
   });
 
@@ -537,12 +593,14 @@ describe("provider model catalog store", () => {
                       value: { serverPath: "/pool/v1" },
                       source: { plugin: "account-pool" },
                       reason: "pooled",
+                      recordValue: false,
                     },
                     {
                       name: "CODEX_POOL_AUTH_TOKEN",
                       value: poolToken,
                       source: { plugin: "account-pool" },
                       reason: "pooled",
+                      recordValue: false,
                     },
                   ],
           };
@@ -765,6 +823,73 @@ describe("provider model catalog store", () => {
     });
   });
 
+  it("waits for discovery on execution-options reads after a cached timeout unless the caller prefers cached answers", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, {
+        id: "host-catalog-fresh-default",
+      });
+      host.setAnswer(() => errorAnswer("command_timeout"));
+      const request = async (preferCached: boolean) => {
+        const query = new URLSearchParams({
+          hostId: host.hostId,
+          providerId: "claude-code",
+          ...(preferCached ? { preferCached: "true" } : {}),
+        });
+        const response = await harness.app.request(
+          `/api/v1/system/execution-options?${query}`,
+        );
+        expect(response.status).toBe(200);
+        return (await response.json()) as Awaited<ReturnType<typeof host.read>>;
+      };
+
+      expect((await request(false)).modelLoadError?.code).toBe("timeout");
+      expect(host.listRequests("claude-code")).toHaveLength(1);
+
+      host.setAnswer((command) =>
+        catalogAnswer(modelList(`${command.providerId}-model`)),
+      );
+      host.clock.now += SECOND;
+      expect((await request(true)).modelLoadError?.code).toBe("timeout");
+      expect(host.listRequests("claude-code")).toHaveLength(1);
+
+      const recovered = await request(false);
+      expect(recovered.modelLoadError).toBeNull();
+      expect(modelIds(recovered)).toEqual(["claude-code-model"]);
+      expect(host.listRequests("claude-code")).toHaveLength(2);
+    });
+  });
+
+  it("discovers the selected model's reasoning on execution-options reads that wait for discovery", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, {
+        id: "host-catalog-fresh-selected",
+      });
+      host.setAnswer((command) =>
+        catalogAnswer(
+          modelList("a").map((model) => ({
+            ...model,
+            reasoningDiscovery: command.selectedModel ? "known" : "unknown",
+            supportedReasoningEfforts: command.selectedModel
+              ? model.supportedReasoningEfforts
+              : [],
+          })),
+        ),
+      );
+
+      const result = await resolveSystemExecutionOptions(harness.deps, {
+        hostId: host.hostId,
+        providerId: "codex",
+        selectedModel: "a",
+      });
+
+      expect(result.models[0]?.reasoningDiscovery).toBe("known");
+      expect(result.models[0]?.supportedReasoningEfforts).not.toEqual([]);
+      expect(
+        host.listRequests().map((command) => command.selectedModel),
+      ).toEqual([undefined, "a"]);
+    });
+  });
+
   it("waits through recorded failures for validation and refreshes a catalog at least a minute old that lacks the override's model", async () => {
     await withTestHarness(async (harness) => {
       const host = setupCatalogHost(harness, { id: "host-catalog-validation" });
@@ -984,23 +1109,6 @@ describe("provider model catalog store", () => {
     });
   });
 
-  it("collapses and truncates a long failure message before serving it to the picker", async () => {
-    await withTestHarness(async (harness) => {
-      const host = setupCatalogHost(harness, { id: "host-catalog-detail" });
-      host.setAnswer(() => ({
-        ok: false,
-        errorCode: "command_failed",
-        errorMessage: `codex stderr:\n${"x".repeat(400)}`,
-      }));
-
-      const response = await host.read("claude-code");
-      expect(response.modelLoadError?.detail).toBe(
-        `codex stderr: ${"x".repeat(285)}\u2026`,
-      );
-      expect(response.modelLoadError?.detail).toHaveLength(300);
-    });
-  });
-
   it("ignores a refresh that settles after a later refresh under another fingerprint", async () => {
     await withTestHarness(async (harness) => {
       const host = setupCatalogHost(harness, { id: "host-catalog-superseded" });
@@ -1153,7 +1261,7 @@ describe("provider model catalog store", () => {
         expect(host.listRequests("claude-code")).toHaveLength(1);
       });
       await host.read("codex");
-      await host.read("acp-cursor");
+      await host.read("acp-grok");
       const joinedRead = host.read("claude-code");
       await settleTimers();
       expect(host.listRequests("claude-code")).toHaveLength(1);

@@ -7,9 +7,8 @@ import {
   type WorkspaceDiffTarget,
   GIT_PLUGIN_ID,
 } from "@bb/domain";
-import { BbHttpError } from "../response.js";
+import { BbHttpError } from "../http-error.js";
 import type { PluginsArea } from "./plugins.js";
-
 
 type DiffTargetArgs =
   | { target: "uncommitted" }
@@ -18,7 +17,10 @@ type DiffTargetArgs =
 
 type EnvironmentReadArgs = { environmentId: string; signal?: AbortSignal };
 
-type RetiredDiffFileArgs = EnvironmentReadArgs & { path: string; side: "old" | "new" } & (
+type RetiredDiffFileArgs = EnvironmentReadArgs & {
+  path: string;
+  side: "old" | "new";
+} & (
     | { target: "uncommitted" }
     | { target: "branch_committed" | "all"; mergeBaseRef: string }
     | { target: "commit"; sha: string }
@@ -120,12 +122,16 @@ function patchKey(
   ignoreWhitespace: boolean,
   path: string,
 ): string {
-  return JSON.stringify([environmentId, target, ignoreWhitespace, path, "current"]);
+  return JSON.stringify([
+    environmentId,
+    target,
+    ignoreWhitespace,
+    path,
+    "current",
+  ]);
 }
 
-export function createRetiredEnvironmentReads(
-  callRpc: PluginsArea["callRpc"],
-) {
+export function createRetiredEnvironmentReads(callRpc: PluginsArea["callRpc"]) {
   function callGit(
     method: string,
     input: JsonValue,
@@ -156,12 +162,16 @@ export function createRetiredEnvironmentReads(
     diff(args: EnvironmentReadArgs & DiffTargetArgs) {
       return callGit(
         "diff",
-        { environmentId: args.environmentId, target: toWorkspaceDiffTarget(args) },
+        {
+          environmentId: args.environmentId,
+          target: toWorkspaceDiffTarget(args),
+        },
         args.signal,
       );
     },
     diffFiles(
-      args: EnvironmentReadArgs & DiffTargetArgs & { ignoreWhitespace?: boolean },
+      args: EnvironmentReadArgs &
+        DiffTargetArgs & { ignoreWhitespace?: boolean },
     ) {
       return callGit(
         "files",
@@ -238,6 +248,51 @@ export function createRetiredEnvironmentReads(
             : { selectedBranch: args.selectedBranch }),
         },
         args.signal,
+      );
+    },
+    experimental_diffViewed(
+      args: EnvironmentReadArgs & DiffTargetArgs & { paths?: string[] },
+    ) {
+      return callGit(
+        "viewed",
+        {
+          environmentId: args.environmentId,
+          target: toWorkspaceDiffTarget(args),
+          ...(args.paths === undefined ? {} : { paths: args.paths }),
+        },
+        args.signal,
+      );
+    },
+    experimental_markDiffViewed(args: {
+      environmentId: string;
+      target: WorkspaceDiffTarget;
+      path: string;
+      revision: string;
+    }) {
+      return callGit(
+        "markViewed",
+        {
+          environmentId: args.environmentId,
+          target: args.target,
+          path: args.path,
+          revision: args.revision,
+        },
+        undefined,
+      );
+    },
+    experimental_clearDiffViewed(args: {
+      environmentId: string;
+      target: WorkspaceDiffTarget;
+      path?: string;
+    }) {
+      return callGit(
+        "clearViewed",
+        {
+          environmentId: args.environmentId,
+          target: args.target,
+          ...(args.path === undefined ? {} : { path: args.path }),
+        },
+        undefined,
       );
     },
   };

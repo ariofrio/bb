@@ -16,7 +16,9 @@ import {
   gitPatchKey,
   type DiffFileEntry,
   type DiffPatchEntry,
+  type GitDiffRepo,
   type GitPatchResult,
+  type GitViewedFile,
   type WorkspaceDiffTarget,
 } from "../../contract.js";
 import { gitRpcContract } from "../../rpc-contract.js";
@@ -28,7 +30,6 @@ import type { DiffPatchState } from "./diff-data.js";
 import { DiffFilesPanel } from "./DiffFilesPanel.js";
 import { makeDiffFileEntry } from "./diff-file-fixtures.js";
 import { useDiffFilesCollapseControls } from "./diffFilesStore.js";
-import type { DiffViewedFile } from "@bb/server-contract";
 
 vi.mock("@tanstack/react-virtual", () => ({
   useVirtualizer: ({ count }: { count: number }) => ({
@@ -79,7 +80,10 @@ vi.mock("./DiffFileCard.js", () => ({
         disabled={isViewedDisabled}
         onChange={(event) => onViewedChange(event.target.checked)}
       />
-      <output aria-label={`Patch ${entry.path}`} data-status={patchState.status}>
+      <output
+        aria-label={`Patch ${entry.path}`}
+        data-status={patchState.status}
+      >
         {patchState.patch ?? patchState.error ?? ""}
       </output>
       <button aria-label={`Load ${entry.path}`} onClick={onLoadPatch} />
@@ -89,6 +93,10 @@ vi.mock("./DiffFileCard.js", () => ({
 }));
 
 const ENVIRONMENT_ID = "env-1";
+
+function resolveWorkspaceFileTarget(path: string) {
+  return { kind: "workspace" as const, environmentId: ENVIRONMENT_ID, path };
+}
 const TARGET: WorkspaceDiffTarget = { type: "uncommitted" };
 
 type Handlers = Partial<PluginRpcTestHandlers<typeof gitRpcContract>>;
@@ -96,6 +104,7 @@ type Handlers = Partial<PluginRpcTestHandlers<typeof gitRpcContract>>;
 function renderPanel(
   props: {
     files: DiffFileEntry[];
+    repos?: GitDiffRepo[];
     filters?: DiffFileFilters;
     initialPatches?: DiffPatchEntry[];
     isLive?: boolean;
@@ -112,8 +121,10 @@ function renderPanel(
       <DiffFilesPanel
         environmentId={ENVIRONMENT_ID}
         target={TARGET}
+        resolveFileTarget={resolveWorkspaceFileTarget}
         diffIdentity="env-1:uncommitted"
         files={next.files}
+        repos={next.repos ?? []}
         filters={next.filters ?? DEFAULT_DIFF_FILE_FILTERS}
         fileFilter=""
         initialPatches={next.initialPatches ?? []}
@@ -199,19 +210,17 @@ function availablePatches(keys: readonly string[]) {
 }
 
 it("shows Viewed only for files whose stored revision matches and marks the current revision", async () => {
-  let viewed: DiffViewedFile[] = [
+  let viewed: GitViewedFile[] = [
     { path: "a.ts", revision: "rev-a" },
     { path: "b.ts", revision: "rev-b-old" },
   ];
-  const markViewed = vi.fn(
-    (input: { path: string; revision: string }) => {
-      viewed = [
-        ...viewed.filter((file) => file.path !== input.path),
-        { path: input.path, revision: input.revision },
-      ];
-      return { ok: true as const };
-    },
-  );
+  const markViewed = vi.fn((input: { path: string; revision: string }) => {
+    viewed = [
+      ...viewed.filter((file) => file.path !== input.path),
+      { path: input.path, revision: input.revision },
+    ];
+    return { ok: true as const };
+  });
   const clearViewed = vi.fn((input: { path?: string }) => {
     viewed = viewed.filter((file) => file.path !== input.path);
     return { ok: true as const };
@@ -398,8 +407,10 @@ it("requests an edited file and a newly added file in one batch", async () => {
       <DiffFilesPanel
         environmentId={ENVIRONMENT_ID}
         target={TARGET}
+        resolveFileTarget={resolveWorkspaceFileTarget}
         diffIdentity="env-1:uncommitted"
         files={current}
+        repos={[]}
         filters={DEFAULT_DIFF_FILE_FILTERS}
         fileFilter=""
         initialPatches={[]}
@@ -472,9 +483,7 @@ it("shows a file's patch failure and retries it", async () => {
 
   available = true;
   fireEvent.click(screen.getByRole("button", { name: "Retry a.ts" }));
-  await waitFor(() =>
-    expect(patchOf("a.ts").textContent).toBe("patch:a.ts"),
-  );
+  await waitFor(() => expect(patchOf("a.ts").textContent).toBe("patch:a.ts"));
 });
 
 it("retries only the patch that failed", async () => {

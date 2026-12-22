@@ -24,7 +24,7 @@ function createTestDaemonSocket(): TestDaemonSocket {
 }
 
 describe("internal environment change websocket hints", () => {
-  it("renews an active session from a late heartbeat after lease expiry", async () => {
+  it("acknowledges a heartbeat for an active session whose persisted lease lapsed", async () => {
     await withTestHarness(async (harness) => {
       const { host, session } = seedHostSession(harness.deps, {
         id: "host-late-heartbeat",
@@ -40,7 +40,7 @@ describe("internal environment change websocket hints", () => {
         hostId: host.id,
         sessionId: session.id,
         socket,
-        raw: JSON.stringify({ type: "heartbeat" }),
+        message: { type: "heartbeat" },
       });
 
       const updatedSession = harness.db
@@ -49,7 +49,6 @@ describe("internal environment change websocket hints", () => {
         .where(eq(hostDaemonSessions.id, session.id))
         .get();
       expect(updatedSession?.status).toBe("active");
-      expect(updatedSession?.leaseExpiresAt).toBeGreaterThan(Date.now());
       expect(socket.send).toHaveBeenCalledWith(
         JSON.stringify({ type: "heartbeat-ack" }),
       );
@@ -93,13 +92,13 @@ describe("internal environment change websocket hints", () => {
         hostId: hostB.host.id,
         sessionId: hostB.session.id,
         socket,
-        raw: JSON.stringify({
+        message: {
           type: "host-rpc.response",
           requestId: "rpc-protocol-session-scoped",
           commandType: "host.list_files",
           ok: true,
           result: { files: [], truncated: false },
-        }),
+        },
       });
 
       await Promise.resolve();
@@ -110,13 +109,13 @@ describe("internal environment change websocket hints", () => {
         hostId: hostA.host.id,
         sessionId: hostA.session.id,
         socket,
-        raw: JSON.stringify({
+        message: {
           type: "host-rpc.response",
           requestId: "rpc-protocol-session-scoped",
           commandType: "host.list_files",
           ok: true,
           result: { files: [], truncated: false },
-        }),
+        },
       });
 
       await expect(observed).resolves.toEqual({
@@ -130,49 +129,51 @@ describe("internal environment change websocket hints", () => {
     });
   });
 
-  it.each([
-    "work-status-changed",
-    "thread-storage-changed",
-    "git-refs-changed",
-  ] as const)(
-    "notifies clients for %s hints without mutating rows",
-    async (change) => {
-      await withTestHarness(async (harness) => {
-        const { host, session } = seedHostSession(harness.deps, {
-          id: `host-env-change-${change}`,
-        });
-        const { project } = seedProjectWithSource(harness.deps, {
-          hostId: host.id,
-        });
-        const environment = seedEnvironment(harness.deps, {
-          hostId: host.id,
-          projectId: project.id,
-          path: `/tmp/env-change-${change}`,
-          status: "ready",
-        });
-        const before = getEnvironment(harness.db, environment.id);
-        const notifyEnvironmentSpy = vi.spyOn(harness.hub, "notifyEnvironment");
-        const socket = createTestDaemonSocket();
-
-        onDaemonSocketMessage(harness.deps, {
-          hostId: host.id,
-          sessionId: session.id,
-          socket,
-          raw: JSON.stringify({
-            type: "environment-change",
-            environmentId: environment.id,
-            change,
-          }),
-        });
-
-        expect(notifyEnvironmentSpy).toHaveBeenCalledWith(environment.id, [
-          change,
-        ]);
-        expect(getEnvironment(harness.db, environment.id)).toEqual(before);
-        expect(socket.close).not.toHaveBeenCalled();
+  it("notifies only the changed thread when its storage changes, and only from its own host", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-storage-owner",
       });
-    },
-  );
+      const other = seedHostSession(harness.deps, {
+        id: "host-storage-other",
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: "/tmp/env-storage-change",
+        status: "ready",
+      });
+      const thread = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+      });
+      const notifyThreadSpy = vi.spyOn(harness.hub, "notifyThread");
+      const notifyEnvironmentSpy = vi.spyOn(harness.hub, "notifyEnvironment");
+      const send = (hostId: string, sessionId: string) =>
+        onDaemonSocketMessage(harness.deps, {
+          hostId,
+          sessionId,
+          socket: createTestDaemonSocket(),
+          message: {
+            type: "thread-storage-change",
+            threadId: thread.id,
+          },
+        });
+
+      send(other.host.id, other.session.id);
+      expect(notifyThreadSpy).not.toHaveBeenCalled();
+
+      send(host.id, session.id);
+      expect(notifyThreadSpy).toHaveBeenCalledTimes(1);
+      expect(notifyThreadSpy).toHaveBeenCalledWith(thread.id, [
+        "storage-changed",
+      ]);
+      expect(notifyEnvironmentSpy).not.toHaveBeenCalled();
+    });
+  });
 
   it("updates sidebar branch labels from daemon metadata without workspace status reads", async () => {
     await withTestHarness(async (harness) => {
@@ -200,7 +201,7 @@ describe("internal environment change websocket hints", () => {
         hostId: host.id,
         sessionId: session.id,
         socket,
-        raw: JSON.stringify({
+        message: {
           type: "environment-metadata-change",
           environmentId: environment.id,
           workspace: {
@@ -210,7 +211,7 @@ describe("internal environment change websocket hints", () => {
             branchName: "main",
             defaultBranch: "main",
           },
-        }),
+        },
       });
 
       expect(socket.close).not.toHaveBeenCalled();
@@ -229,7 +230,7 @@ describe("internal environment change websocket hints", () => {
           hostId: host.id,
           sessionId: session.id,
           socket,
-          raw: JSON.stringify({
+          message: {
             type: "environment-metadata-change",
             environmentId: environment.id,
             workspace: {
@@ -239,7 +240,7 @@ describe("internal environment change websocket hints", () => {
               branchName,
               defaultBranch: "main",
             },
-          }),
+          },
         });
         expect(getEnvironment(harness.db, environment.id)).toMatchObject({
           branchName,
@@ -281,11 +282,11 @@ describe("internal environment change websocket hints", () => {
         hostId: hostA.host.id,
         sessionId: hostA.session.id,
         socket,
-        raw: JSON.stringify({
+        message: {
           type: "environment-change",
           environmentId: environment.id,
           change: "work-status-changed",
-        }),
+        },
       });
 
       expect(notifyEnvironmentSpy).not.toHaveBeenCalled();
@@ -315,11 +316,11 @@ describe("internal environment change websocket hints", () => {
           hostId: host.id,
           sessionId: session.id,
           socket,
-          raw: JSON.stringify({
+          message: {
             type: "environment-change",
             environmentId,
             change: "work-status-changed",
-          }),
+          },
         });
       }
 
@@ -340,11 +341,11 @@ describe("internal environment change websocket hints", () => {
         hostId: host.id,
         sessionId: session.id,
         socket,
-        raw: JSON.stringify({
+        message: {
           type: "environment-change",
           environmentId: "env-1",
           change: "status-changed",
-        }),
+        },
       });
 
       expect(socket.close).toHaveBeenCalledWith(1008, "invalid-message");

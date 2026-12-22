@@ -1,12 +1,6 @@
 // @vitest-environment jsdom
 
-import {
-  cleanup,
-  fireEvent,
-  screen,
-  waitFor,
-  within,
-} from "@testing-library/react";
+import { cleanup, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PluginThreadListProps } from "@get-bb/plugin-sdk/app";
 import {
@@ -82,7 +76,11 @@ const THREADS = [
     createdAt: 6,
     updatedAt: 6,
     latestAttentionAt: 6,
-    host: { id: "host_laptop", name: "Laptop" },
+    host: {
+      id: "host_laptop",
+      name: "Laptop",
+      experimental_icon: "machine:unknown",
+    },
     environment: {
       id: "env_web",
       name: null,
@@ -103,13 +101,15 @@ const THREADS = [
   }),
 ];
 
+const scrollElement = document.createElement("div");
+
 function props(): PluginThreadListProps {
   return {
     activeThreadId: null,
     activeProjectId: null,
     isCompactViewport: false,
+    experimental_scrollElement: scrollElement,
     onNavigate: vi.fn(),
-    searchQuery: "",
   };
 }
 
@@ -154,19 +154,84 @@ afterEach(() => {
 });
 
 describe("thread-list plugin", () => {
-  it("shows the navigation skeleton until preferences load", () => {
-    setPreferencesMirrorStorageForTest(null);
-    renderSlot(registration, props(), {
-      sidebarThreads: {
-        projects: PROJECTS,
-        sections: SECTIONS,
-        threads: THREADS,
-      },
-      rpc: { listPreferences: () => new Promise(() => undefined) },
-    });
-    expect(screen.getByLabelText("Loading sidebar navigation")).not.toBeNull();
-    expect(threadIds()).toEqual([]);
-  });
+  it.each([false, true])(
+    "offers Load more in Custom without replacing pinned rows (mobile: %s)",
+    async (mobile) => {
+      const fetchNextPage = vi.fn(async () => {});
+      const input = props();
+      renderSlot(
+        registration,
+        { ...input, isCompactViewport: mobile },
+        {
+          sidebarThreads: {
+            projects: PROJECTS,
+            sections: SECTIONS,
+            threads: THREADS,
+            experimental_page: {
+              hasNextPage: true,
+              isFetchingNextPage: false,
+              isFetchNextPageError: false,
+              fetchNextPage,
+            },
+          },
+          rpc: {
+            listPreferences: () => ({
+              preferences: {
+                ...defaultPreferences(),
+                organizationMode: "chronological",
+              },
+            }),
+          },
+        },
+      );
+      const button = await screen.findByRole("button", {
+        name: "Load more threads",
+      });
+      expect(screen.getByText("Pinned thread")).toBeTruthy();
+      expect(fetchNextPage).not.toHaveBeenCalled();
+      fireEvent.click(button);
+      expect(fetchNextPage).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    ["empty", true],
+    ["empty", false],
+    ["hidden", false],
+    ["pinned", false],
+  ] as const)(
+    "with only %s threads, shows the project group when showEmptyProjects is %s",
+    async (kind, showEmptyProjects) => {
+      setPreferencesMirrorStorageForTest(null);
+      renderList(
+        { organizationMode: "project", showEmptyProjects },
+        {
+          sidebarThreads: {
+            projects: PROJECTS,
+            sections: [],
+            threads: [
+              ...THREADS.filter((thread) => thread.projectId === "proj_app"),
+              ...(kind === "empty"
+                ? []
+                : [
+                    makeSidebarThread({
+                      id: "thr_web_only",
+                      projectId: "proj_web",
+                      title: "Web only",
+                      isHidden: kind === "hidden",
+                      isPinned: kind === "pinned",
+                      pinnedAt: kind === "pinned" ? 10 : null,
+                    }),
+                  ]),
+            ],
+          },
+        },
+      );
+      await screen.findByText("Parent thread");
+      expect(sectionHeaders()).toContain("App");
+      expect(sectionHeaders().includes("Web")).toBe(showEmptyProjects);
+    },
+  );
 
   it("renders pinned, custom sections, and loose threads in chronological mode", async () => {
     setPreferencesMirrorStorageForTest(null);
@@ -369,29 +434,4 @@ describe("thread-list plugin", () => {
       );
     },
   );
-
-  it("calls onNavigate when a thread row is opened", async () => {
-    setPreferencesMirrorStorageForTest(null);
-    const listProps = props();
-    renderSlot(registration, listProps, {
-      sidebarThreads: {
-        projects: PROJECTS,
-        sections: SECTIONS,
-        threads: THREADS,
-      },
-      rpc: {
-        listPreferences: () => ({
-          preferences: {
-            ...defaultPreferences(),
-            organizationMode: "chronological",
-          },
-        }),
-      },
-    });
-    const link = await screen.findByRole("link", {
-      name: "Open Personal thread",
-    });
-    link.click();
-    await waitFor(() => expect(listProps.onNavigate).toHaveBeenCalledOnce());
-  });
 });

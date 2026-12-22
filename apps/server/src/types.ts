@@ -1,10 +1,11 @@
 import type { CustomProviderModel } from "@bb/config/bb-app-managed-config";
-import type { DbConnection } from "@bb/db";
+import type { DbConnection, WalCheckpointer } from "@bb/db";
 import type { FeatureFlags, ProviderNativeSkillRoots } from "@bb/domain";
 import type { Logger } from "@bb/logger";
 import type { PendingInteractionLifecycle } from "./services/interactions/pending-interactions.js";
 import type { MachineAuthService } from "./services/machine-auth.js";
-import type { AppUpdateService } from "./services/system/app-update.js";
+import type { ThreadTokens } from "./services/threads/thread-tokens.js";
+import type { ScheduledAppUpdateService } from "./services/system/app-update-schedule.js";
 import type { CliCommandService } from "./services/system/cli-command.js";
 import type { AppVersionService } from "./services/system/app-version.js";
 import type { BbAppManagedConfigReloader } from "./services/system/bb-app-managed-config.js";
@@ -18,8 +19,9 @@ import type { SkillTreeRegistry } from "./services/skills/injected-skills.js";
 import type { ProviderRegistryService } from "./services/providers/provider-registry.js";
 import type { AiServiceRegistry } from "./services/ai/ai-service-registry.js";
 import type { PluginHostArtifactRegistry } from "./services/plugins/plugin-host-artifact-registry.js";
-import type { ProviderNativeRootsCache } from "./services/providers/native-roots.js";
+import type { ProjectSkillIndexCache } from "./services/skills/skill-listing.js";
 import type { ProviderLiveCommandsCache } from "./services/providers/provider-live-commands.js";
+import type { AccessService } from "./services/access/access-service.js";
 
 export type ServerLogger = Pick<Logger, "debug" | "error" | "info" | "warn">;
 
@@ -34,7 +36,6 @@ export interface ServerRuntimeConfig {
   isDevelopment: boolean;
   performanceDiagnosticsAvailable: boolean;
   marketplaceUrl: string;
-  connectGateKeysUrl: string;
   serverPort: number;
   sharedSkillRoots: ProviderNativeSkillRoots;
   appUrl?: string;
@@ -49,10 +50,11 @@ export interface AppDeps {
   lifecycleDedupers: LifecycleDedupers;
   logger: ServerLogger;
   machineAuth: MachineAuthService;
+  threadTokens: ThreadTokens;
   pendingInteractions: PendingInteractionLifecycle;
   providerRegistry: ProviderRegistryService;
   pluginHostArtifacts: PluginHostArtifactRegistry;
-  providerNativeRoots: ProviderNativeRootsCache;
+  projectSkillIndexes: ProjectSkillIndexCache;
   providerLiveCommands: ProviderLiveCommandsCache;
   aiServices: AiServiceRegistry;
   skillTreeRegistry: SkillTreeRegistry;
@@ -60,10 +62,12 @@ export interface AppDeps {
   terminalSessions: TerminalSessionLifecycle;
   watchInterests: WatchInterestCoordinator;
   sharedPorts: HostSharedPortCoordinator;
+  walCheckpointer: WalCheckpointer;
 }
 
 export interface ServerAppDeps extends AppDeps {
-  appUpdate: AppUpdateService;
+  access: AccessService;
+  appUpdate: ScheduledAppUpdateService;
   appVersion: AppVersionService;
   bbAppManagedConfig: BbAppManagedConfigReloader;
   cliCommand: CliCommandService;
@@ -77,6 +81,7 @@ export type WorkSessionDeps = Pick<
   | "logger"
   | "lifecycleDedupers"
   | "machineAuth"
+  | "threadTokens"
   | "providerRegistry"
   | "pluginHostArtifacts"
   | "aiServices"

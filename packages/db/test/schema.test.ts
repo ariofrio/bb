@@ -1,5 +1,6 @@
 import { createMigratedConnection } from "../src/testing.js";
 import { eq } from "drizzle-orm";
+import { getTableConfig, SQLiteTable } from "drizzle-orm/sqlite-core";
 import { describe, expect, it } from "vitest";
 import {
   createEnvironmentId,
@@ -24,7 +25,9 @@ import {
   threadDynamicContextFileStates,
   threads,
 } from "../src/index.js";
+import * as schema from "../src/schema.js";
 
+import { getOwnerUserId } from "../src/data/users.js";
 interface ColumnNameRow {
   name: string;
 }
@@ -39,7 +42,35 @@ interface TableColumnRow {
   name: string;
 }
 
+interface IndexNameRow {
+  name: string;
+}
+
+function declaredIndexNames(): string[] {
+  return Object.values(schema)
+    .filter((value) => value instanceof SQLiteTable)
+    .flatMap((table) =>
+      getTableConfig(table).indexes.map((index) => index.config.name),
+    )
+    .sort();
+}
+
 describe("db rebuild schema", () => {
+  it("declares every index a migrated database has", () => {
+    const db = createMigratedConnection();
+
+    const migratedIndexNames = db.$client
+      .prepare<[], IndexNameRow>(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name",
+      )
+      .all()
+      .map((index) => index.name);
+
+    expect(migratedIndexNames).toEqual(declaredIndexNames());
+
+    closeConnection(db);
+  });
+
   it("does not retain the derived host daemon heartbeat column", () => {
     const db = createMigratedConnection();
 
@@ -218,6 +249,7 @@ describe("db rebuild schema", () => {
       .run();
     db.insert(threads)
       .values({
+        createdByUserId: getOwnerUserId(db),
         id: threadId,
         projectId,
         environmentId,
@@ -265,6 +297,7 @@ describe("db rebuild schema", () => {
       .run();
     db.insert(threads)
       .values({
+        createdByUserId: getOwnerUserId(db),
         id: threadId,
         projectId,
         providerId: "codex",
@@ -401,6 +434,7 @@ describe("db rebuild schema", () => {
       .run();
     db.insert(threads)
       .values({
+        createdByUserId: getOwnerUserId(db),
         id: threadId,
         projectId,
         environmentId,
@@ -449,6 +483,7 @@ describe("db rebuild schema", () => {
       .run();
     db.insert(threads)
       .values({
+        createdByUserId: getOwnerUserId(db),
         id: threadId,
         projectId,
         providerId: "codex",
@@ -522,6 +557,7 @@ describe("db rebuild schema", () => {
       .run();
     db.insert(threads)
       .values({
+        createdByUserId: getOwnerUserId(db),
         id: threadId,
         projectId,
         providerId: "codex",
@@ -559,18 +595,6 @@ describe("db rebuild schema", () => {
     ).toThrow();
 
     closeConnection(db);
-  });
-
-  it("generates prefixed ids for rebuild entities", () => {
-    expect(createHostId()).toMatch(/^host_/u);
-    expect(createProjectId()).toMatch(/^proj_/u);
-    expect(createProjectSourceId()).toMatch(/^src_/u);
-    expect(createEnvironmentId()).toMatch(/^env_/u);
-    expect(createThreadId()).toMatch(/^thr_/u);
-    expect(createEventId()).toMatch(/^evt_/u);
-    expect(createPromptHistoryEntryId()).toMatch(/^phist_/u);
-    expect(createQueuedThreadMessageId()).toMatch(/^qmsg_/u);
-    expect(createHostDaemonSessionId()).toMatch(/^hses_/u);
   });
 
   it("requires a non-null data_dir on host_daemon_sessions", () => {

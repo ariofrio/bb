@@ -1,4 +1,3 @@
-import * as questionFormHost from "@bb/shared-ui/question-form-host";
 import * as voiceInputTextarea from "@bb/shared-ui/voice-input-textarea";
 import * as react from "react";
 import * as reactDom from "react-dom";
@@ -22,11 +21,12 @@ import * as tailwindMerge from "tailwind-merge";
 import * as classVarianceAuthority from "class-variance-authority";
 import * as sharedUiIcon from "@bb/shared-ui/icon";
 import { createDebouncedCallbackScheduler } from "@bb/domain";
-import { BbHttpError } from "@bb/sdk/browser";
-import type { QueryClient } from "@tanstack/react-query";
-import { markEnabledPluginListStale } from "@/hooks/cache-owners/plugin-cache-owner";
-import { pluginListQueryOptions } from "@/hooks/queries/plugin-settings-queries";
-import { createPluginToast } from "@/lib/notifications/plugin-toast";
+import { isCancelledError, type QueryClient } from "@tanstack/react-query";
+import { markPluginShellSummaryStale } from "@/hooks/cache-owners/plugin-cache-owner";
+import { pluginShellSummaryQueryOptions } from "@/hooks/queries/plugin-shell-summary-queries";
+import { isPluginAccessDenied } from "@/lib/plugin-shell-access";
+import { toast as pluginToast } from "@/lib/plugin-sonner";
+import { isOfficialPlugin } from "@/lib/official-plugins";
 import { appQueryClient } from "./app-query-client";
 import {
   setServerPluginsStarting,
@@ -54,7 +54,23 @@ import {
 } from "./plugin-app-definition";
 import { setPluginAssetIcons } from "@bb/shared-ui/icon-registry";
 import { setPluginLogoUrls, type PluginLogoUrls } from "./plugin-logos";
-import { createRetryingModuleLoader } from "./plugin-frontend-lazy";
+import {
+  pluginRuntimeGroupsFor,
+  warmPluginRuntimeGroups,
+} from "./plugin-runtime-groups";
+import { queueSplitPreload } from "./split-prefetch";
+import { loadLazyComponents, ORDERED_REVEAL_BOUND_MS } from "./lazy-parts";
+import { startRestoredCoreContributionParts } from "./core-contribution-parts";
+import {
+  holdsPage,
+  namesPlugin,
+  restoredLazyParts,
+  restoredPartComponents,
+  type RestoredLazyPart,
+} from "./restored-lazy-parts";
+import { readStoredPanelTabs } from "./fixed-panel-tabs-state";
+import { preloadPluginSdkMembers } from "@/components/plugin/lazy-sdk-components";
+import { whenScreenPainted } from "./screen-paint";
 import {
   pluginSdkAppImplementation,
   retiredPluginSdkAppMembers,
@@ -64,7 +80,10 @@ import {
   flushPluginSlotChanges,
   removePluginSlotRegistrations,
   setBuiltinPluginIds,
+  setOfficialMarketplacePluginIds,
+  setLoadingPluginFrontends,
   setPluginSlotRegistrations,
+  settleLoadingPluginFrontend,
   type PluginRegistrationSet,
 } from "./plugin-slots";
 import {
@@ -82,11 +101,19 @@ interface PluginFrontendBundle {
   sdkVersion: string;
   compatible: boolean;
   runtimeSlots: string[];
+  staticChunkUrls: string[];
+  lazyChunkUrls: string[];
+  lazyRuntimeSlots: string[];
 }
 
 export interface PluginFrontendCandidate {
   pluginId: string;
   bundle: PluginFrontendBundle;
+}
+
+export interface PluginFrontendCandidates {
+  candidates: PluginFrontendCandidate[];
+  startingPluginIds: string[];
 }
 
 type PluginFrontendRecord =
@@ -159,9 +186,8 @@ export async function loadPluginFrontend(
     };
   }
   try {
-    const runtimeGroups = lazyRuntimeGroups.filter((group) =>
-      group.slots.some((slot) => bundle.runtimeSlots.includes(slot)),
-    );
+    for (const url of bundle.staticChunkUrls) deps.prefetchModule(url);
+    const runtimeGroups = pluginRuntimeGroupsFor(bundle.runtimeSlots);
     if (runtimeGroups.length > 0) {
       const slotsProvided = Promise.all(
         runtimeGroups.map(async (group) => {
@@ -175,6 +201,12 @@ export async function loadPluginFrontend(
     const mod = await deps.importModule(bundle.jsUrl);
     if (typeof mod !== "object" || mod === null) {
       throw new Error("bundle did not evaluate to a module namespace");
+    }
+    if (bundle.lazyChunkUrls.length > 0 || bundle.lazyRuntimeSlots.length > 0) {
+      queueSplitPreload(async () => {
+        for (const url of bundle.lazyChunkUrls) deps.prefetchModule(url);
+        warmPluginRuntimeGroups(bundle.lazyRuntimeSlots);
+      });
     }
     return {
       pluginId,
@@ -190,7 +222,7 @@ export async function loadPluginFrontend(
   }
 }
 
-interface BbPluginRuntime {
+export interface BbPluginRuntime {
   react: unknown;
   reactDom: unknown;
   reactDomClient: unknown;
@@ -211,12 +243,13 @@ interface BbPluginRuntime {
   vaul: unknown;
   pierreDiffs?: unknown;
   pierreDiffsReact?: unknown;
+  zod?: unknown;
   clsx: unknown;
   tailwindMerge: unknown;
   classVarianceAuthority: unknown;
   sharedUiIcon: unknown;
-  questionFormHost: typeof questionFormHost;
   voiceInputTextarea: typeof voiceInputTextarea;
+  loadRuntimeSlot: (slot: string) => Promise<void>;
 }
 
 type RuntimeHost = typeof globalThis & { __bbPluginRuntime?: BbPluginRuntime };
@@ -243,54 +276,58 @@ export function installPluginRuntime(): BbPluginRuntime {
     radixPopover,
     radixSelect,
     radixTooltip,
-    sonner: { ...sonner, toast: createPluginToast(sonner.toast) },
+    sonner: { ...sonner, toast: pluginToast },
     vaul,
     clsx,
     tailwindMerge,
     classVarianceAuthority,
     sharedUiIcon,
-    questionFormHost,
     voiceInputTextarea,
+    loadRuntimeSlot: async (slot) => {
+      for (const group of pluginRuntimeGroupsFor([slot])) {
+        Object.assign(installPluginRuntime(), await group.load());
+      }
+    },
   };
   return host.__bbPluginRuntime;
 }
 
-const lazyRuntimeGroups = [
-  {
-    slots: ["pierreDiffs", "pierreDiffsReact"],
-    load: createRetryingModuleLoader(async () => {
-      const { pierreRuntimeSlots } = await import("./plugin-pierre-runtime");
-      return pierreRuntimeSlots;
-    }),
-  },
-] satisfies {
-  slots: (keyof BbPluginRuntime)[];
-  load: () => Promise<Partial<BbPluginRuntime>>;
-}[];
+type PluginListFreshness = "await-refresh" | "reuse-cached";
+
+async function fetchShellPluginSummary(
+  queryClient: QueryClient,
+  freshness: PluginListFreshness,
+) {
+  const options = pluginShellSummaryQueryOptions();
+  for (;;) {
+    try {
+      return freshness === "reuse-cached"
+        ? await queryClient.ensureQueryData(options)
+        : await queryClient.fetchQuery(options);
+    } catch (error) {
+      if (!isCancelledError(error)) throw error;
+    }
+  }
+}
 
 export async function fetchFrontendCandidates(
-  queryClient: QueryClient = appQueryClient,
-): Promise<PluginFrontendCandidate[]> {
+  queryClient: QueryClient,
+  freshness: PluginListFreshness,
+): Promise<PluginFrontendCandidates> {
   let plugins;
   try {
-    plugins = await queryClient.fetchQuery(
-      pluginListQueryOptions({ enabled: true }),
-    );
+    plugins = await fetchShellPluginSummary(queryClient, freshness);
   } catch (error) {
     setServerPluginsStarting(false);
-    if (
-      error instanceof BbHttpError &&
-      (error.status === 401 || error.status === 403)
-    ) {
-      setPluginLogoUrls(new Map());
-      setPluginAssetIcons(new Map());
-      return [];
+    if (isPluginAccessDenied(error)) {
+      return { candidates: [], startingPluginIds: [] };
     }
     throw error;
   }
-  setServerPluginsStarting(
-    plugins.some((plugin) => plugin.enabled && plugin.status === "starting"),
+  const startingPluginIds = plugins.flatMap((plugin) =>
+    plugin.enabled && plugin.status === "starting" ? [plugin.id] : [],
   );
+  setServerPluginsStarting(startingPluginIds.length > 0);
   const candidates: PluginFrontendCandidate[] = [];
   const logoUrls = new Map<string, PluginLogoUrls>();
   const assetIcons = new Map<string, string>();
@@ -324,7 +361,10 @@ export async function fetchFrontendCandidates(
       plugin.provenance === "builtin" ? [plugin.id] : [],
     ),
   );
-  return candidates;
+  setOfficialMarketplacePluginIds(
+    plugins.flatMap((plugin) => (isOfficialPlugin(plugin) ? [plugin.id] : [])),
+  );
+  return { candidates, startingPluginIds };
 }
 
 export { applyPluginCss } from "./plugin-css";
@@ -379,7 +419,7 @@ interface PluginFrontendReconcileState {
   pendingControllers: Map<string, AbortController>;
   pendingStatusOwners: Map<string, symbol>;
   diagnostics: Map<string, PluginFrontendDiagnostic>;
-  tornDown: boolean;
+  discarded: boolean;
 }
 
 export function createPluginFrontendReconcileState(): PluginFrontendReconcileState {
@@ -392,12 +432,12 @@ export function createPluginFrontendReconcileState(): PluginFrontendReconcileSta
     pendingControllers: new Map(),
     pendingStatusOwners: new Map(),
     diagnostics: new Map(),
-    tornDown: false,
+    discarded: false,
   };
 }
 
 export interface PluginFrontendReconcileDeps {
-  fetchCandidates: () => Promise<PluginFrontendCandidate[]>;
+  fetchCandidates: () => Promise<PluginFrontendCandidates>;
   importModule: (url: string) => Promise<unknown>;
   importRetryDelaysMs: readonly number[];
   applyCss: (pluginId: string, url: string | null) => void | Promise<void>;
@@ -410,10 +450,14 @@ export interface PluginFrontendReconcileDeps {
     registrations: PluginRegistrationSet,
   ) => void;
   removeRegistrations: (pluginId: string) => void;
+  setLoadingPlugins: (pluginIds: readonly string[]) => void;
+  settlePluginLoad: (pluginId: string) => void;
   beginSlotBatch: () => () => void;
   flushSlotBatch: () => void;
   warn: (message: string) => void;
   priorityPluginIds: () => readonly string[];
+  restoredLazyParts: () => readonly RestoredLazyPart[];
+  whenScreenPainted: () => Promise<void>;
   mountTimeoutMs?: number;
   cssReadyTimeoutMs?: number;
   diagnosticsChanged?: () => void;
@@ -478,12 +522,11 @@ async function callDisposer(
   }
 }
 
-async function disposeGeneration(
+async function runContentScriptDisposers(
   pluginId: string,
   activation: ActivePluginFrontendGeneration,
   deps: PluginFrontendReconcileDeps,
 ): Promise<PluginFrontendFailure[]> {
-  if (activation.disposed) return [];
   activation.disposed = true;
   activation.controller.abort();
   const failures: PluginFrontendFailure[] = [];
@@ -497,6 +540,16 @@ async function disposeGeneration(
     );
     if (failure !== null) failures.push(failure);
   }
+  return failures;
+}
+
+async function disposeGeneration(
+  pluginId: string,
+  activation: ActivePluginFrontendGeneration,
+  deps: PluginFrontendReconcileDeps,
+): Promise<PluginFrontendFailure[]> {
+  if (activation.disposed) return [];
+  const failures = await runContentScriptDisposers(pluginId, activation, deps);
   activation.cssRelease?.();
   activation.cssRelease = null;
   clearPluginThreadRowStatusesByOwner(activation.statusOwner);
@@ -520,7 +573,7 @@ async function deactivateCommittedGeneration(
   state.appliedHashes.delete(pluginId);
   if (removePublishedUi) {
     deps.removeRegistrations(pluginId);
-    deps.applyCss(pluginId, null);
+    void deps.applyCss(pluginId, null);
   }
   return failures;
 }
@@ -700,9 +753,9 @@ export async function reconcilePluginFrontends(
   deps: PluginFrontendReconcileDeps,
   onChanges?: () => void,
 ): Promise<void> {
-  if (state.tornDown) return;
-  const candidates = await deps.fetchCandidates();
-  if (state.tornDown) return;
+  if (state.discarded) return;
+  const { candidates, startingPluginIds } = await deps.fetchCandidates();
+  if (state.discarded) return;
   const candidateIds = new Set(candidates.map((c) => c.pluginId));
   if (
     [...state.records.keys()].some((pluginId) => !candidateIds.has(pluginId)) ||
@@ -710,6 +763,12 @@ export async function reconcilePluginFrontends(
   ) {
     onChanges?.();
   }
+  deps.setLoadingPlugins([
+    ...startingPluginIds,
+    ...candidates
+      .filter((candidate) => !isCandidateApplied(candidate, state))
+      .map((candidate) => candidate.pluginId),
+  ]);
   for (const pluginId of [...state.records.keys()]) {
     if (candidateIds.has(pluginId)) continue;
     state.pendingControllers.get(pluginId)?.abort();
@@ -759,6 +818,9 @@ async function reconcileCandidates(
       }
       prefetched.add(candidate.pluginId);
       deps.prefetchModule(candidate.bundle.jsUrl);
+      for (const url of candidate.bundle.staticChunkUrls) {
+        deps.prefetchModule(url);
+      }
     }
   };
   if (pendingPriority === 0) priorityLoaded();
@@ -766,11 +828,15 @@ async function reconcileCandidates(
     ordered,
     PLUGIN_FRONTEND_LOAD_CONCURRENCY,
     async (candidate, index) => {
+      if (!priorityPluginIds.includes(candidate.pluginId)) {
+        await deps.whenScreenPainted();
+      }
       untaken = index + 1;
       prefetchAhead();
       try {
         await reconcileCandidate(candidate, state, deps);
       } finally {
+        deps.settlePluginLoad(candidate.pluginId);
         if (priorityPluginIds.includes(candidate.pluginId)) {
           pendingPriority -= 1;
           if (pendingPriority === 0) priorityLoaded();
@@ -790,6 +856,29 @@ function isCandidateApplied(
     previous.status !== "failed" &&
     state.appliedHashes.get(candidate.pluginId) === candidate.bundle.hash
   );
+}
+
+function startRestoredLazyParts(
+  parts: readonly RestoredLazyPart[],
+  pluginId: string,
+  registrations: ReturnType<typeof collectPluginAppRegistrations>,
+): Promise<void> | null {
+  const pageComponents: unknown[] = [];
+  const shownComponents: unknown[] = [];
+  for (const part of parts) {
+    const components = restoredPartComponents(part, pluginId, registrations);
+    (holdsPage(part) ? pageComponents : shownComponents).push(...components);
+  }
+  void loadLazyComponents(shownComponents);
+  const loading = loadLazyComponents(pageComponents);
+  if (loading === null) return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    loading,
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, ORDERED_REVEAL_BOUND_MS);
+    }),
+  ]).finally(() => clearTimeout(timer));
 }
 
 async function reconcileCandidate(
@@ -827,9 +916,13 @@ async function reconcileCandidate(
     );
   if (candidate.bundle.cssUrl !== null)
     deps.prefetchCss(candidate.bundle.cssUrl);
+  const restoredParts = deps.restoredLazyParts();
+  if (restoredParts.some((part) => namesPlugin(part, pluginId))) {
+    for (const url of candidate.bundle.lazyChunkUrls) deps.prefetchModule(url);
+  }
   let record = await importAttempt();
   for (const delayMs of deps.importRetryDelaysMs) {
-    if (record.status !== "failed" || state.tornDown) break;
+    if (record.status !== "failed" || state.discarded) break;
     await new Promise((resolve) => setTimeout(resolve, delayMs));
     retryCount += 1;
     record = await importAttempt();
@@ -898,9 +991,15 @@ async function reconcileCandidate(
     return;
   }
 
+  const restoredPage = startRestoredLazyParts(
+    restoredParts,
+    pluginId,
+    collected,
+  );
   const generation = (state.generationByPluginId.get(pluginId) ?? 0) + 1;
   state.generationByPluginId.set(pluginId, generation);
   await applyCssBeforePublish(pluginId, candidate.bundle.cssUrl, deps);
+  if (restoredPage !== null) await restoredPage;
   const replacesActiveGeneration = state.activeGenerations.has(pluginId);
   const cssRelease =
     collected.contentScripts.length > 0 ? deps.retainCss(pluginId) : null;
@@ -928,17 +1027,19 @@ async function reconcileCandidate(
   );
   state.pendingControllers.delete(pluginId);
   state.pendingStatusOwners.delete(pluginId);
-  if (state.tornDown) {
+  if (state.discarded) {
     if (activationResult.ok) {
-      await disposeGeneration(pluginId, activationResult.activation, deps);
+      await runContentScriptDisposers(
+        pluginId,
+        activationResult.activation,
+        deps,
+      );
     }
-    deps.removeRegistrations(pluginId);
-    deps.applyCss(pluginId, null);
     return;
   }
   if (!activationResult.ok) {
     deps.removeRegistrations(pluginId);
-    deps.applyCss(pluginId, null);
+    void deps.applyCss(pluginId, null);
     const failed: PluginFrontendRecord = {
       pluginId,
       status: "failed",
@@ -971,41 +1072,19 @@ async function reconcileCandidate(
   });
 }
 
-export async function disposePluginFrontends(
+export function discardPluginFrontends(
   state: PluginFrontendReconcileState,
   deps: PluginFrontendReconcileDeps,
-): Promise<void> {
-  state.tornDown = true;
-  const pendingPluginIds = [...state.pendingControllers.keys()];
-  for (const [pluginId, controller] of state.pendingControllers) {
+): void {
+  if (state.discarded) return;
+  state.discarded = true;
+  for (const controller of state.pendingControllers.values()) {
     controller.abort();
-    const statusOwner = state.pendingStatusOwners.get(pluginId);
-    if (statusOwner !== undefined) {
-      clearPluginThreadRowStatusesByOwner(statusOwner);
-    }
   }
-  state.pendingControllers.clear();
-  state.pendingStatusOwners.clear();
-  const pluginIds = new Set([
-    ...pendingPluginIds,
-    ...state.records.keys(),
-    ...state.activeGenerations.keys(),
-  ]);
-  for (const pluginId of pluginIds) {
-    const active = state.activeGenerations.get(pluginId);
-    if (active !== undefined) {
-      await disposeGeneration(pluginId, active, deps);
-    }
-    clearPluginThreadRowStatuses(pluginId);
-    deps.removeRegistrations(pluginId);
-    deps.applyCss(pluginId, null);
+  for (const [pluginId, activation] of state.activeGenerations) {
+    if (activation.disposed) continue;
+    void runContentScriptDisposers(pluginId, activation, deps);
   }
-  state.records.clear();
-  state.appliedHashes.clear();
-  state.failedImportAttempts.clear();
-  state.activeGenerations.clear();
-  state.diagnostics.clear();
-  deps.diagnosticsChanged?.();
 }
 
 export function createPluginFrontendReconcileScheduler(args: {
@@ -1045,11 +1124,15 @@ let browserDiagnosticsSnapshot: ReadonlyMap<string, PluginFrontendDiagnostic> =
   new Map();
 const browserDiagnosticsListeners = new Set<() => void>();
 
-function publishBrowserDiagnostics(): void {
-  browserDiagnosticsSnapshot = new Map(state.diagnostics);
+function publishLoadFailed(): void {
   setPluginFrontendLoadFailed(
     [...state.records.values()].some((record) => record.status !== "loaded"),
   );
+}
+
+function publishBrowserDiagnostics(): void {
+  browserDiagnosticsSnapshot = new Map(state.diagnostics);
+  publishLoadFailed();
   for (const listener of browserDiagnosticsListeners) listener();
 }
 
@@ -1058,7 +1141,8 @@ const PLUGIN_SLOT_BATCH_MAX_HOLD_MS = 150;
 const PLUGIN_FRONTEND_IMPORT_RETRY_DELAYS_MS = [500, 2_000];
 
 const browserReconcileDeps: PluginFrontendReconcileDeps = {
-  fetchCandidates: fetchFrontendCandidates,
+  fetchCandidates: () =>
+    fetchFrontendCandidates(appQueryClient, "await-refresh"),
   importModule: (url) => import(/* @vite-ignore */ url),
   importRetryDelaysMs: PLUGIN_FRONTEND_IMPORT_RETRY_DELAYS_MS,
   applyCss: applyPluginCss,
@@ -1066,9 +1150,14 @@ const browserReconcileDeps: PluginFrontendReconcileDeps = {
   prefetchModule: prefetchPluginModule,
   retainCss: retainPluginCss,
   priorityPluginIds: () => frontendPriorityPluginIds(window.location.pathname),
+  restoredLazyParts: () =>
+    restoredLazyParts(window.location.pathname, readStoredPanelTabs),
+  whenScreenPainted: whenScreenPainted,
   resetCrashedSlots: resetCrashedPluginSlots,
   setRegistrations: setPluginSlotRegistrations,
   removeRegistrations: removePluginSlotRegistrations,
+  setLoadingPlugins: setLoadingPluginFrontends,
+  settlePluginLoad: settleLoadingPluginFrontend,
   beginSlotBatch: () =>
     beginPluginSlotBatch({ maxHoldMs: PLUGIN_SLOT_BATCH_MAX_HOLD_MS }),
   flushSlotBatch: flushPluginSlotChanges,
@@ -1094,7 +1183,7 @@ export function subscribePluginFrontendDiagnostics(
 
 interface PluginFrontendPageLifecycleDeps {
   restore: () => void;
-  teardown: () => void;
+  discard: () => void;
 }
 
 export function createPluginFrontendPageLifecycle(
@@ -1106,7 +1195,7 @@ export function createPluginFrontendPageLifecycle(
   return {
     onPageHide(event) {
       if (event.persisted) return;
-      deps.teardown();
+      deps.discard();
     },
     onPageShow(event) {
       if (!event.persisted) return;
@@ -1122,10 +1211,7 @@ function installPluginFrontendPageLifecycle(): void {
   pageLifecycleListenersInstalled = true;
   const lifecycle = createPluginFrontendPageLifecycle({
     restore: () => schedulePluginFrontendReconcile(),
-    teardown: () => {
-      setPluginFrontendReconcilePending(true);
-      void disposePluginFrontends(state, browserReconcileDeps);
-    },
+    discard: () => discardPluginFrontends(state, browserReconcileDeps),
   });
   window.addEventListener("pagehide", (event) => lifecycle.onPageHide(event));
   window.addEventListener("pageshow", (event) => lifecycle.onPageShow(event));
@@ -1135,8 +1221,17 @@ export function bootPluginFrontends(): Promise<void> {
   bootPromise ??= (async () => {
     installPluginRuntime();
     installPluginFrontendPageLifecycle();
-    await reconcilePluginFrontends(state, browserReconcileDeps);
+    const restoredParts = browserReconcileDeps.restoredLazyParts();
+    if (restoredParts.some(holdsPage)) preloadPluginSdkMembers();
+    startRestoredCoreContributionParts(restoredParts);
+    await reconcilePluginFrontends(state, {
+      ...browserReconcileDeps,
+      fetchCandidates: () =>
+        fetchFrontendCandidates(appQueryClient, "reuse-cached"),
+    });
+    publishLoadFailed();
   })().catch((error: unknown) => {
+    setPluginFrontendLoadFailed(true);
     console.warn(
       `plugin frontend boot failed: ${error instanceof Error ? error.message : String(error)}`,
     );
@@ -1147,17 +1242,12 @@ export function bootPluginFrontends(): Promise<void> {
 async function runLiveReconcile(): Promise<void> {
   try {
     await bootPromise;
-    await markEnabledPluginListStale({ queryClient: appQueryClient });
-    if (state.tornDown) {
-      setPluginFrontendReconcilePending(true);
-      state.tornDown = false;
-      bootPromise = null;
-      await bootPluginFrontends();
-      return;
-    }
+    if (state.discarded) return;
+    await markPluginShellSummaryStale({ queryClient: appQueryClient });
     await reconcilePluginFrontends(state, browserReconcileDeps, () =>
       setPluginFrontendReconcilePending(true),
     );
+    publishLoadFailed();
   } catch (error) {
     console.warn(
       `plugin frontend reconcile failed: ${error instanceof Error ? error.message : String(error)}`,

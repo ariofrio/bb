@@ -1,8 +1,6 @@
 // @vitest-environment jsdom
 
 import { createDeferredPromise } from "@bb/test-helpers";
-import { makeHost } from "@bb/test-helpers/domain-fixtures";
-import type { ServerAccessStatus } from "@bb/server-contract";
 import {
   act,
   cleanup,
@@ -16,9 +14,12 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { sdk } from "@/lib/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
-import { makeSystemConfig } from "@/test/fixtures/system-config";
 import { Dialog, DialogContent } from "@bb/shared-ui/dialog";
-import { AddMachineContent, ManualMachineSetup } from "./AddMachineDialog";
+import {
+  AddMachineInline,
+  MachineEnrollmentEndedError,
+  ManualMachineSetup,
+} from "./AddMachineDialog";
 
 vi.mock("@/lib/sdk", () => ({
   sdk: {
@@ -36,21 +37,6 @@ vi.mock("@/lib/sdk", () => ({
 vi.mock("@/lib/ws", () => ({
   wsManager: { subscribe: vi.fn(), unsubscribe: vi.fn() },
 }));
-
-const READY_SERVER_ACCESS: ServerAccessStatus = {
-  providers: [
-    {
-      id: "direct",
-      displayName: "Manual",
-      description: "Use your own domain or network address.",
-      pluginId: null,
-      availability: null,
-    },
-  ],
-  defaultProviderId: "direct",
-  effectiveUrl: "https://bb.example.com",
-  urlSource: "setting",
-};
 
 beforeEach(() => {
   vi.stubGlobal("crypto", {
@@ -73,6 +59,14 @@ const reservedHost: Awaited<ReturnType<typeof sdk.hosts.experimental_create>> =
     type: "persistent",
     status: "disconnected",
     machineProviderId: "manual",
+    ownerThreadId: null,
+    kind: null,
+    os: null,
+    model: null,
+    detectedKind: null,
+    kindOverride: null,
+    notifyWhenOffline: null,
+    warnWhenOffline: true,
     lifecycle: {
       phase: "creating",
       suspendedAt: null,
@@ -83,6 +77,7 @@ const reservedHost: Awaited<ReturnType<typeof sdk.hosts.experimental_create>> =
     maxPermissionMode: "full",
     lastSeenAt: null,
     lastRejectedProtocolVersion: null,
+    route: null,
     createdAt: 1,
     updatedAt: 1,
   };
@@ -95,7 +90,11 @@ function stubManualLaunch(configure?: () => void) {
     expiresAt: Date.now() + 60_000,
   });
   vi.mocked(sdk.hosts.get).mockImplementation(() => new Promise(() => {}));
-  vi.mocked(sdk.hosts.delete).mockResolvedValue({ ok: true });
+  vi.mocked(sdk.hosts.delete).mockResolvedValue({
+    ok: true,
+    progress: "complete",
+    warnings: [],
+  });
   configure?.();
 }
 
@@ -117,42 +116,6 @@ function setup(configure?: () => void) {
     <ManualMachineSetup serverMachineName={null} onOpenChange={() => {}} />,
   );
 }
-
-function renderAddMachineContent(primaryHostId: string | null) {
-  stubManualLaunch(() => {
-    vi.mocked(sdk.system.config).mockResolvedValue(
-      makeSystemConfig({ serverAccess: READY_SERVER_ACCESS, primaryHostId }),
-    );
-    vi.mocked(sdk.hosts.list).mockResolvedValue([
-      makeHost({ id: "host_laptop", name: "MacBook Pro" }),
-      makeHost({ id: "host_server", name: "Mac mini" }),
-    ]);
-  });
-  return renderInDialog(<AddMachineContent onOpenChange={() => {}} />);
-}
-
-it("names the server machine a new machine depends on", async () => {
-  const rendered = renderAddMachineContent("host_server");
-  expect(
-    await screen.findByText(
-      "The new machine will connect to the bb server on Mac mini. Keep that computer on so the new machine can keep working.",
-    ),
-  ).toBeDefined();
-  rendered.unmount();
-});
-
-it("does not name a fallback machine when the server has no primary host", async () => {
-  const rendered = renderAddMachineContent(null);
-  await waitFor(() => expect(sdk.hosts.list).toHaveBeenCalled());
-  await screen.findByText("bb machine enroll test");
-  expect(
-    screen.getByText(
-      "The new machine will connect to your bb server. Keep the server machine on so the new machine can keep working.",
-    ),
-  ).toBeDefined();
-  expect(screen.queryByText(/Mac mini|MacBook Pro/u)).toBeNull();
-  rendered.unmount();
-});
 
 it("cancels a creating manual launch when the dialog content closes", async () => {
   const rendered = setup();
@@ -292,4 +255,63 @@ it("reuses the launch key on retry and replaces it on regeneration without rando
   expect(sdk.hosts.delete).toHaveBeenCalledWith({ hostId: reservedHost.id });
   await screen.findByText("expired enrollment command");
   rendered.unmount();
+});
+
+it.each([
+  ["dialog", "ManualMachineSetup"],
+  ["inline", "AddMachineInline"],
+] as const)(
+  "reports enrollment failures from the %s setup but not its own close",
+  async (_surface, component) => {
+    const failure = new Error("Connection lost");
+    stubManualLaunch(() => {
+      vi.mocked(sdk.hosts.experimental_create).mockRejectedValueOnce(failure);
+    });
+    const onEnrollmentFailed = vi.fn();
+    const rendered = renderInDialog(
+      component === "AddMachineInline" ? (
+        <AddMachineInline onEnrollmentFailed={onEnrollmentFailed} />
+      ) : (
+        <ManualMachineSetup
+          serverMachineName={null}
+          onOpenChange={() => {}}
+          onEnrollmentFailed={onEnrollmentFailed}
+        />
+      ),
+    );
+    await waitFor(() =>
+      expect(onEnrollmentFailed).toHaveBeenCalledExactlyOnceWith(failure),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await screen.findByText("bb machine enroll test");
+    rendered.unmount();
+    await waitFor(() => expect(sdk.hosts.delete).toHaveBeenCalled());
+    expect(onEnrollmentFailed).toHaveBeenCalledOnce();
+  },
+);
+
+it("reports a machine whose setup ended without connecting as ended", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const onEnrollmentFailed = vi.fn();
+  stubManualLaunch(() => {
+    vi.mocked(sdk.hosts.get).mockResolvedValue({
+      ...reservedHost,
+      connectMachineId: null,
+      threadStorageRootPath: null,
+      lifecycle: { ...reservedHost.lifecycle, phase: "destroyed" },
+    });
+  });
+  renderInDialog(
+    <ManualMachineSetup
+      serverMachineName={null}
+      onOpenChange={() => {}}
+      onEnrollmentFailed={onEnrollmentFailed}
+    />,
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1_000);
+  });
+  expect(onEnrollmentFailed).toHaveBeenCalledExactlyOnceWith(
+    expect.any(MachineEnrollmentEndedError),
+  );
 });

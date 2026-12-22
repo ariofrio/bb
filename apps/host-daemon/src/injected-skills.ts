@@ -11,7 +11,12 @@ import {
   type HostDaemonSkillTreeFile,
   type HostDaemonSkillTreeManifest,
 } from "@bb/host-daemon-contract";
-import { hashSkillTreeFiles } from "@bb/host-daemon-contract/skill-tree";
+import {
+  hashSkillTreeFiles,
+  isSkillTreeFilePath,
+  MAX_SKILL_TREE_DEPTH,
+  MAX_SKILL_TREE_FILES,
+} from "@bb/host-daemon-contract/skill-tree";
 import { isPathWithinDirectory } from "@bb/process-utils";
 import { SKILL_FILE_NAME } from "./command-discovery.js";
 import { isFsErrorWithCode } from "./fs-errors.js";
@@ -22,6 +27,7 @@ import {
   copyVerifiedFile,
   FileTransferVerificationError,
   hashFile,
+  mapFilesConcurrently,
   takeExactBytes,
   writeVerifiedFile,
 } from "@bb/file-transfer";
@@ -38,8 +44,6 @@ const STAGE_CATALOG_FILE = "catalog.json";
 const WINDOWS_RENAME_RETRY_BUDGET_MS = 5_000;
 const WINDOWS_TRANSIENT_RENAME_CODES = ["EPERM", "EACCES", "EBUSY"] as const;
 const SKILL_NAME_PATTERN = /^(?!.*--)[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/u;
-const MAX_STAGED_SKILL_FILES = 1_000;
-const MAX_STAGED_SKILL_DEPTH = 24;
 export const EMPTY_SKILL_CATALOG_HASH = createHash("sha256")
   .update("bb-global-skills-v1-empty")
   .digest("hex");
@@ -112,7 +116,18 @@ interface WalkSkillTreeArgs {
   currentPath: string;
   depth: number;
   rootPath: string;
-  state: SkillTreeCollectionState;
+  state: SkillTreeWalkState;
+}
+
+interface SkillTreeWalkState {
+  directories: CollectedSkillDirectory[];
+  files: WalkedSkillFile[];
+}
+
+interface WalkedSkillFile {
+  mode: number;
+  relativePath: string;
+  sourcePath: string;
 }
 
 interface SkillTreeCollectionState {
@@ -131,6 +146,26 @@ interface WriteStageRootArgs {
   logger: InjectedSkillsLogger;
   skillTreeTransport: SkillTreeTransport | undefined;
   trees: readonly CollectedSkillTree[];
+}
+
+interface StageTreeFailure {
+  error: unknown;
+  source: HostDaemonInjectedSkillSource;
+}
+
+class InjectedSkillStageError extends Error {
+  readonly failures: readonly StageTreeFailure[];
+
+  constructor(failures: readonly StageTreeFailure[]) {
+    const [first] = failures;
+    super(
+      first?.error instanceof Error
+        ? first.error.message
+        : "Unable to stage injected skills",
+    );
+    this.name = "InjectedSkillStageError";
+    this.failures = failures;
+  }
 }
 
 interface BuildSkillRootsArgs {
@@ -159,7 +194,42 @@ interface CreateCatalogFileArgs {
 
 const MAX_COLLECTED_TREE_MEMOS = 256;
 const MAX_COLLECTED_TREE_MEMO_FILES = 16_384;
+const MAX_CONCURRENT_DOWNLOAD_WRITES = 16;
+const MAX_BUFFERED_DOWNLOAD_FILE_BYTES = 1024 * 1024;
 const MAX_STAGE_ATTEMPTS = 3;
+const MAX_STORED_TREE_COLLECT_ATTEMPTS = 2;
+const MAX_CONCURRENT_SKILL_TREE_PULLS = 6;
+
+interface SkillTreePullSlots {
+  active: number;
+  waiting: (() => void)[];
+}
+
+const skillTreePullSlots = new Map<string, SkillTreePullSlots>();
+
+async function withSkillTreePullSlot<T>(
+  dataDir: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  const slots = skillTreePullSlots.get(dataDir) ?? { active: 0, waiting: [] };
+  skillTreePullSlots.set(dataDir, slots);
+  if (slots.active >= MAX_CONCURRENT_SKILL_TREE_PULLS) {
+    await new Promise<void>((resolve) => slots.waiting.push(resolve));
+  } else {
+    slots.active += 1;
+  }
+  try {
+    return await work();
+  } finally {
+    const next = slots.waiting.shift();
+    if (next !== undefined) {
+      next();
+    } else {
+      slots.active -= 1;
+      if (slots.active === 0) skillTreePullSlots.delete(dataDir);
+    }
+  }
+}
 
 const collectedTreeMemos = new Map<string, SkillTreeCollectionState>();
 const scheduledSkillStoreGcs = new Set<string>();
@@ -264,9 +334,9 @@ function assertUsableSkillDirectory(args: CollectSkillDirectoryArgs): void {
 }
 
 async function walkSkillTree(args: WalkSkillTreeArgs): Promise<void> {
-  if (args.depth > MAX_STAGED_SKILL_DEPTH) {
+  if (args.depth > MAX_SKILL_TREE_DEPTH) {
     throw new Error(
-      `Skill tree exceeds max depth ${MAX_STAGED_SKILL_DEPTH}: ${args.rootPath}`,
+      `Skill tree exceeds max depth ${MAX_SKILL_TREE_DEPTH}: ${args.rootPath}`,
     );
   }
 
@@ -309,17 +379,14 @@ async function walkSkillTree(args: WalkSkillTreeArgs): Promise<void> {
     if (!entryStat.isFile()) {
       throw new Error(`Skill tree entry is not a regular file: ${sourcePath}`);
     }
-    if (args.state.files.length + 1 > MAX_STAGED_SKILL_FILES) {
+    if (args.state.files.length + 1 > MAX_SKILL_TREE_FILES) {
       throw new Error(
-        `Skill tree exceeds max file count ${MAX_STAGED_SKILL_FILES}: ${args.rootPath}`,
+        `Skill tree exceeds max file count ${MAX_SKILL_TREE_FILES}: ${args.rootPath}`,
       );
     }
-    const hashed = await hashFile(readPath);
     args.state.files.push({
-      contentSha256: hashed.sha256,
       mode: entryStat.mode & 0o777,
       relativePath,
-      sizeBytes: hashed.sizeBytes,
       sourcePath: readPath,
     });
   }
@@ -365,7 +432,7 @@ async function collectSkillDirectory(
     );
   }
 
-  const state: SkillTreeCollectionState = {
+  const walked: SkillTreeWalkState = {
     directories: [],
     files: [],
   };
@@ -374,10 +441,20 @@ async function collectSkillDirectory(
     currentPath: args.sourceRootPath,
     depth: 0,
     rootPath: args.sourceRootPath,
-    state,
+    state: walked,
   });
 
-  return state;
+  return {
+    directories: walked.directories,
+    files: await mapFilesConcurrently(walked.files, async (file) => {
+      const hashed = await hashFile(file.sourcePath);
+      return {
+        ...file,
+        contentSha256: hashed.sha256,
+        sizeBytes: hashed.sizeBytes,
+      };
+    }),
+  };
 }
 
 function rememberCollectedTree(
@@ -400,6 +477,10 @@ function rememberCollectedTree(
     collectedTreeMemos.delete(oldestKey);
     memoFiles -= oldest.files.length;
   }
+}
+
+function forgetCollectedTree(key: string): void {
+  collectedTreeMemos.delete(key);
 }
 
 function recallCollectedTree(key: string): SkillTreeCollectionState | null {
@@ -502,12 +583,11 @@ async function copyCollectedTree(args: StageTreeArgs): Promise<void> {
       recursive: true,
     });
   }
-  for (const file of args.tree.files) {
+  await mapFilesConcurrently(args.tree.files, async (file) => {
     const destinationPath = path.join(
       args.skillDirectoryPath,
       file.relativePath,
     );
-    await fs.mkdir(path.dirname(destinationPath), { recursive: true });
     await copyVerifiedFile({
       destinationPath,
       expected: {
@@ -519,7 +599,7 @@ async function copyCollectedTree(args: StageTreeArgs): Promise<void> {
       mode: file.mode,
       sourcePath: file.sourcePath,
     });
-  }
+  });
 }
 
 export async function copyInjectedSkillSource(
@@ -648,23 +728,43 @@ async function writeStageRoot(args: WriteStageRootArgs): Promise<string> {
 
   try {
     await fs.mkdir(path.join(tempRootPath, "skills"), { recursive: true });
-    for (const tree of args.trees) {
-      if (tree.source.kind === "tree") {
-        if (args.skillTreeTransport === undefined) {
-          throw new Error("Skill tree fetch transport is unavailable");
+    const failures: StageTreeFailure[] = [];
+    await Promise.all(
+      args.trees.map(async (tree) => {
+        if (tree.source.kind !== "tree") return;
+        try {
+          if (args.skillTreeTransport === undefined) {
+            throw new Error("Skill tree fetch transport is unavailable");
+          }
+          await ensureStoredSkillTree({
+            dataDir: args.dataDir,
+            logger: args.logger,
+            skillTreeTransport: args.skillTreeTransport,
+            treeHash: tree.source.treeHash,
+          });
+        } catch (error) {
+          failures.push({ error, source: tree.source });
         }
-        await ensureStoredSkillTree({
-          dataDir: args.dataDir,
-          logger: args.logger,
-          skillTreeTransport: args.skillTreeTransport,
-          treeHash: tree.source.treeHash,
+      }),
+    );
+    const unavailable = new Set(failures.map(({ source }) => source));
+    for (const tree of args.trees) {
+      if (unavailable.has(tree.source)) continue;
+      try {
+        await copyCollectedTree({
+          skillDirectoryPath: path.join(
+            tempRootPath,
+            "skills",
+            tree.source.name,
+          ),
+          tree,
         });
+      } catch (error) {
+        if (!isSourceChangedDuringStage(error)) throw error;
+        failures.push({ error, source: tree.source });
       }
-      await copyCollectedTree({
-        skillDirectoryPath: path.join(tempRootPath, "skills", tree.source.name),
-        tree,
-      });
     }
+    if (failures.length > 0) throw new InjectedSkillStageError(failures);
     await fs.writeFile(
       path.join(tempRootPath, STAGE_CATALOG_FILE),
       `${JSON.stringify(
@@ -728,19 +828,6 @@ function resolveStoredTreeRootPath(dataDir: string, treeHash: string): string {
   return path.join(resolveSkillStoreRootPath(dataDir), treeHash);
 }
 
-function isSafeTreePath(entryPath: string): boolean {
-  const segments = entryPath.split("/");
-  return (
-    !entryPath.includes("\\") &&
-    !path.posix.isAbsolute(entryPath) &&
-    !path.win32.isAbsolute(entryPath) &&
-    segments.length <= MAX_STAGED_SKILL_DEPTH + 1 &&
-    segments.every(
-      (segment) => segment !== "" && segment !== "." && segment !== "..",
-    )
-  );
-}
-
 function validatedManifestFiles(
   manifest: HostDaemonSkillTreeManifest,
   treeHash: string,
@@ -750,14 +837,14 @@ function validatedManifestFiles(
       `Fetched skill tree hash mismatch: expected ${treeHash}, received ${manifest.treeHash}`,
     );
   }
-  if (manifest.files.length > MAX_STAGED_SKILL_FILES) {
+  if (manifest.files.length > MAX_SKILL_TREE_FILES) {
     throw new Error(
-      `Skill tree exceeds max file count ${MAX_STAGED_SKILL_FILES}`,
+      `Skill tree exceeds max file count ${MAX_SKILL_TREE_FILES}`,
     );
   }
   const paths = new Set<string>();
   for (const file of manifest.files) {
-    if (!isSafeTreePath(file.path)) {
+    if (!isSkillTreeFilePath(file.path)) {
       throw new Error(`Skill tree entry has unsafe path: ${file.path}`);
     }
     if (paths.has(file.path)) {
@@ -902,7 +989,7 @@ async function indexStoredFilesBySha256(
     if (!(await isStoredTreeComplete(treeRootPath))) continue;
     const manifest = await readStoredTreeManifest(treeRootPath);
     for (const file of manifest?.files ?? []) {
-      if (!isSafeTreePath(file.path) || filesBySha256.has(file.sha256)) {
+      if (!isSkillTreeFilePath(file.path) || filesBySha256.has(file.sha256)) {
         continue;
       }
       filesBySha256.set(
@@ -942,22 +1029,50 @@ async function downloadTreeFiles(args: {
       args.files.map((file) => file.path),
     ),
   );
+  const writes = new Set<Promise<void>>();
+  const failures: { error: unknown; index: number }[] = [];
+  const write = (
+    file: HostDaemonSkillTreeFile,
+    source: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+  ) =>
+    writeVerifiedFile({
+      destinationPath: path.join(args.contentRootPath, ...file.path.split("/")),
+      durable: false,
+      expected: storedFileExpectation(file),
+      label: `Skill tree file ${file.path}`,
+      mode: { kind: "exact", mode: file.mode },
+      source,
+    });
   try {
-    for (const file of args.files) {
-      await writeVerifiedFile({
-        destinationPath: path.join(
-          args.contentRootPath,
-          ...file.path.split("/"),
-        ),
-        durable: false,
-        expected: storedFileExpectation(file),
-        label: `Skill tree file ${file.path}`,
-        mode: { kind: "exact", mode: file.mode },
-        source: takeExactBytes(reader, file.sizeBytes),
-      });
+    for (const [index, file] of args.files.entries()) {
+      if (failures.length > 0) break;
+      if (file.sizeBytes > MAX_BUFFERED_DOWNLOAD_FILE_BYTES) {
+        await write(file, takeExactBytes(reader, file.sizeBytes));
+        continue;
+      }
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of takeExactBytes(reader, file.sizeBytes)) {
+        chunks.push(chunk);
+      }
+      while (writes.size >= MAX_CONCURRENT_DOWNLOAD_WRITES) {
+        await Promise.race(writes);
+      }
+      const pending: Promise<void> = write(file, chunks)
+        .then(
+          () => undefined,
+          (error: unknown) => {
+            failures.push({ error, index });
+          },
+        )
+        .finally(() => writes.delete(pending));
+      writes.add(pending);
     }
+    await Promise.all(writes);
+    const [failure] = failures.sort((left, right) => left.index - right.index);
+    if (failure !== undefined) throw failure.error;
     await reader.assertEnded();
   } catch (error) {
+    await Promise.all(writes);
     await reader.cancel().catch(() => undefined);
     throw error;
   }
@@ -980,44 +1095,63 @@ async function pullTreeIntoStore(args: {
     `.tmp-${args.treeHash}-${process.pid}-${Date.now()}-${randomUUID()}`,
   );
   const contentRootPath = path.join(tempRootPath, STORE_CONTENT_DIR);
-  const storedFiles = await indexStoredFilesBySha256(args.dataDir);
   const downloads: HostDaemonSkillTreeFile[] = [];
-  const downloadShas = new Set<string>();
   const duplicates: HostDaemonSkillTreeFile[] = [];
   const pulledFiles = new Map<string, string>();
   let reusedFiles = 0;
   try {
     await fs.mkdir(contentRootPath, { recursive: true });
+    for (const directoryPath of new Set(
+      files.map((file) =>
+        path.dirname(path.join(contentRootPath, ...file.path.split("/"))),
+      ),
+    )) {
+      await fs.mkdir(directoryPath, { recursive: true });
+    }
+    const uniqueFiles: HostDaemonSkillTreeFile[] = [];
+    const uniqueShas = new Set<string>();
     for (const file of files) {
-      const destinationPath = path.join(
-        contentRootPath,
-        ...file.path.split("/"),
-      );
-      await fs.mkdir(path.dirname(destinationPath), { recursive: true });
-      const storedPath = storedFiles.get(file.sha256);
-      if (storedPath !== undefined && !pulledFiles.has(file.sha256)) {
+      if (uniqueShas.has(file.sha256)) {
+        duplicates.push(file);
+        continue;
+      }
+      uniqueShas.add(file.sha256);
+      uniqueFiles.push(file);
+    }
+    await runInSerialLane(skillStoreQueues, args.dataDir, async () => {
+      const storedFiles = await indexStoredFilesBySha256(args.dataDir);
+      const reused = await mapFilesConcurrently(uniqueFiles, async (file) => {
+        const storedPath = storedFiles.get(file.sha256);
+        if (storedPath === undefined) return false;
         try {
           await copyVerifiedFile({
-            destinationPath,
+            destinationPath: path.join(
+              contentRootPath,
+              ...file.path.split("/"),
+            ),
             expected: storedFileExpectation(file),
             label: `Stored skill file ${file.path}`,
             mode: file.mode,
             sourcePath: storedPath,
           });
-          pulledFiles.set(file.sha256, destinationPath);
-          reusedFiles += 1;
-          continue;
+          return true;
         } catch (error) {
           if (!isRecoverableLocalCopyError(error)) throw error;
+          return false;
         }
-      }
-      if (pulledFiles.has(file.sha256) || downloadShas.has(file.sha256)) {
-        duplicates.push(file);
-        continue;
-      }
-      downloads.push(file);
-      downloadShas.add(file.sha256);
-    }
+      });
+      uniqueFiles.forEach((file, index) => {
+        if (!reused[index]) {
+          downloads.push(file);
+          return;
+        }
+        pulledFiles.set(
+          file.sha256,
+          path.join(contentRootPath, ...file.path.split("/")),
+        );
+        reusedFiles += 1;
+      });
+    });
     if (downloads.length > 0) {
       await downloadTreeFiles({
         contentRootPath,
@@ -1032,7 +1166,7 @@ async function pullTreeIntoStore(args: {
         );
       }
     }
-    for (const file of duplicates) {
+    await mapFilesConcurrently(duplicates, async (file) => {
       const sourcePath = pulledFiles.get(file.sha256);
       if (sourcePath === undefined) {
         throw new Error(`Missing pulled skill file for ${file.path}`);
@@ -1044,7 +1178,7 @@ async function pullTreeIntoStore(args: {
         mode: file.mode,
         sourcePath,
       });
-    }
+    });
     await fs.writeFile(
       path.join(tempRootPath, STORE_MANIFEST_FILE),
       `${JSON.stringify(manifest)}\n`,
@@ -1054,10 +1188,13 @@ async function pullTreeIntoStore(args: {
       path.join(tempRootPath, STORE_COMPLETE_MARKER),
       "complete\n",
     );
-    await publishDirectory({
-      destinationPath: treeRootPath,
-      isComplete: isStoredTreeComplete,
-      tempRootPath,
+    await runInSerialLane(skillStoreQueues, args.dataDir, async () => {
+      await publishDirectory({
+        destinationPath: treeRootPath,
+        isComplete: isStoredTreeComplete,
+        tempRootPath,
+      });
+      await touchStoredTree(treeRootPath);
     });
   } finally {
     await fs.rm(tempRootPath, { recursive: true, force: true });
@@ -1074,7 +1211,6 @@ async function pullTreeIntoStore(args: {
     },
     "Pulled injected skill tree",
   );
-  await touchStoredTree(treeRootPath);
   return path.join(treeRootPath, STORE_CONTENT_DIR);
 }
 
@@ -1089,105 +1225,194 @@ export async function ensureStoredSkillTree(args: {
   if (pending) {
     return pending;
   }
-  const pull = runInSerialLane(skillStoreQueues, args.dataDir, async () => {
-    const treeRootPath = resolveStoredTreeRootPath(args.dataDir, args.treeHash);
-    if (await isStoredTreeComplete(treeRootPath)) {
-      await touchStoredTree(treeRootPath);
-      return path.join(treeRootPath, STORE_CONTENT_DIR);
-    }
-    return pullTreeIntoStore(args);
-  }).finally(() => pendingSkillTreePulls.delete(key));
+  const pull = (async () => {
+    const stored = await runInSerialLane(
+      skillStoreQueues,
+      args.dataDir,
+      async () => {
+        const treeRootPath = resolveStoredTreeRootPath(
+          args.dataDir,
+          args.treeHash,
+        );
+        if (!(await isStoredTreeComplete(treeRootPath))) return null;
+        await touchStoredTree(treeRootPath);
+        return path.join(treeRootPath, STORE_CONTENT_DIR);
+      },
+    );
+    return (
+      stored ??
+      withSkillTreePullSlot(args.dataDir, () => pullTreeIntoStore(args))
+    );
+  })().finally(() => pendingSkillTreePulls.delete(key));
   pendingSkillTreePulls.set(key, pull);
   return pull;
+}
+
+function warnSkippedSkillSource(
+  logger: InjectedSkillsLogger,
+  source: HostDaemonInjectedSkillSource,
+  error: unknown,
+): void {
+  logger.warn(
+    {
+      name: source.name,
+      sourceType: source.sourceType,
+      ...(source.kind === "tree"
+        ? { treeHash: source.treeHash }
+        : { sourceRootPath: source.sourceRootPath }),
+      reason:
+        error instanceof Error && error.message.trim().length > 0
+          ? error.message
+          : "Unable to stage injected skill",
+    },
+    "Skipping injected skill during staging",
+  );
+}
+
+function findStoredTreeMismatch(
+  tree: SkillTreeCollectionState,
+  manifest: HostDaemonSkillTreeManifest | null,
+  treeHash: string,
+): string | null {
+  if (manifest === null) return "has no readable manifest";
+  let expectedFiles: HostDaemonSkillTreeFile[];
+  try {
+    expectedFiles = validatedManifestFiles(manifest, treeHash);
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+  const storedFiles = new Map(
+    tree.files.map((file) => [file.relativePath, file]),
+  );
+  if (storedFiles.size !== expectedFiles.length) {
+    return `holds ${storedFiles.size} files, expected ${expectedFiles.length}`;
+  }
+  for (const expected of expectedFiles) {
+    const stored = storedFiles.get(expected.path);
+    if (stored === undefined) return `is missing ${expected.path}`;
+    if (stored.sizeBytes !== expected.sizeBytes) {
+      return `has ${expected.path} at ${stored.sizeBytes} bytes, expected ${expected.sizeBytes}`;
+    }
+    if (stored.contentSha256 !== expected.sha256) {
+      return `has ${expected.path} with content that does not match its manifest`;
+    }
+  }
+  return null;
+}
+
+async function discardStoredSkillTree(
+  dataDir: string,
+  treeHash: string,
+): Promise<void> {
+  await runInSerialLane(skillStoreQueues, dataDir, () =>
+    fs.rm(resolveStoredTreeRootPath(dataDir, treeHash), {
+      recursive: true,
+      force: true,
+    }),
+  );
+}
+
+async function collectStoredSkillTree(args: {
+  dataDir: string;
+  logger: InjectedSkillsLogger;
+  skillTreeTransport: SkillTreeTransport;
+  source: Extract<HostDaemonInjectedSkillSource, { kind: "tree" }>;
+}): Promise<CollectedSkillTree> {
+  const { source } = args;
+  for (let attempt = 1; ; attempt += 1) {
+    const sourceRootPath = await ensureStoredSkillTree({
+      dataDir: args.dataDir,
+      logger: args.logger,
+      skillTreeTransport: args.skillTreeTransport,
+      treeHash: source.treeHash,
+    });
+    const skillFilePath = path.resolve(sourceRootPath, source.entryPath);
+    if (!isPathWithinDirectory(sourceRootPath, skillFilePath)) {
+      throw new Error(
+        `Injected skill entry path escapes tree: ${source.entryPath}`,
+      );
+    }
+    let mismatch: string;
+    try {
+      const tree = await collectSkillTree({
+        boundaryPath: sourceRootPath,
+        source,
+        sourceRootPath,
+        skillFilePath,
+      });
+      const found = findStoredTreeMismatch(
+        tree,
+        await readStoredTreeManifest(path.dirname(sourceRootPath)),
+        source.treeHash,
+      );
+      if (found === null) return tree;
+      mismatch = found;
+    } catch (error) {
+      if (!isSourceChangedDuringStage(error)) throw error;
+      mismatch = `changed while it was read: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    if (attempt >= MAX_STORED_TREE_COLLECT_ATTEMPTS) {
+      throw new Error(`Stored skill tree ${source.treeHash} ${mismatch}`);
+    }
+    args.logger.warn(
+      { name: source.name, reason: mismatch, treeHash: source.treeHash },
+      "Discarding a stored injected skill tree that does not match its manifest",
+    );
+    await discardStoredSkillTree(args.dataDir, source.treeHash);
+  }
 }
 
 async function collectInjectedSkillTrees(
   args: StageInjectedSkillSourcesArgs,
   logger: InjectedSkillsLogger,
   sortedSources: readonly HostDaemonInjectedSkillSource[],
-): Promise<{ pulledStoredTree: boolean; trees: CollectedSkillTree[] }> {
-  const trees: CollectedSkillTree[] = [];
-  let pulledStoredTree = false;
-  for (const source of sortedSources) {
-    if (source.kind === "tree") {
-      const memoKey = storedTreeMemoKey(args.dataDir, source);
-      const remembered = recallCollectedTree(memoKey);
-      if (remembered !== null) {
-        trees.push(toCollectedSkillTree(source, remembered));
-        continue;
+  onStoredTreePull: () => void,
+): Promise<CollectedSkillTree[]> {
+  const collected = await Promise.all(
+    sortedSources.map(async (source): Promise<CollectedSkillTree | null> => {
+      if (source.kind === "tree") {
+        const memoKey = storedTreeMemoKey(args.dataDir, source);
+        const remembered = recallCollectedTree(memoKey);
+        if (remembered !== null) {
+          return toCollectedSkillTree(source, remembered);
+        }
+        try {
+          if (args.skillTreeTransport === undefined) {
+            throw new Error("Skill tree fetch transport is unavailable");
+          }
+          onStoredTreePull();
+          const tree = await collectStoredSkillTree({
+            dataDir: args.dataDir,
+            logger,
+            skillTreeTransport: args.skillTreeTransport,
+            source,
+          });
+          rememberCollectedTree(memoKey, tree);
+          return tree;
+        } catch (error) {
+          warnSkippedSkillSource(logger, source, error);
+          return null;
+        }
       }
       try {
-        if (args.skillTreeTransport === undefined) {
-          throw new Error("Skill tree fetch transport is unavailable");
-        }
-        pulledStoredTree = true;
-        const sourceRootPath = await ensureStoredSkillTree({
-          dataDir: args.dataDir,
-          logger,
-          skillTreeTransport: args.skillTreeTransport,
-          treeHash: source.treeHash,
-        });
-        const skillFilePath = path.resolve(sourceRootPath, source.entryPath);
-        if (!isPathWithinDirectory(sourceRootPath, skillFilePath)) {
-          throw new Error(
-            `Injected skill entry path escapes tree: ${source.entryPath}`,
-          );
-        }
-        const tree = await collectSkillTree({
-          boundaryPath: sourceRootPath,
-          source,
-          sourceRootPath,
-          skillFilePath,
-        });
-        rememberCollectedTree(memoKey, tree);
-        trees.push(tree);
-      } catch (error) {
-        logger.warn(
-          {
-            name: source.name,
-            treeHash: source.treeHash,
-            sourceType: source.sourceType,
-            reason:
-              error instanceof Error && error.message.trim().length > 0
-                ? error.message
-                : "Unable to pull injected skill tree",
-          },
-          "Failed to pull required injected skill tree",
-        );
-        throw error;
-      }
-      continue;
-    }
-    try {
-      const project =
-        source.sourceType === "project" ||
-        source.sourceType === "shared-project";
-      if (project && args.workspacePath === null)
-        throw new Error("Project skill staging requires a workspace");
-      trees.push(
-        await collectSkillTree({
+        const project =
+          source.sourceType === "project" ||
+          source.sourceType === "shared-project";
+        if (project && args.workspacePath === null)
+          throw new Error("Project skill staging requires a folder");
+        return await collectSkillTree({
           boundaryPath: project ? args.workspacePath : null,
           source,
           sourceRootPath: source.sourceRootPath,
           skillFilePath: source.skillFilePath,
-        }),
-      );
-    } catch (error) {
-      logger.warn(
-        {
-          name: source.name,
-          sourceRootPath: source.sourceRootPath,
-          sourceType: source.sourceType,
-          reason:
-            error instanceof Error && error.message.trim().length > 0
-              ? error.message
-              : "Unable to stage injected skill",
-        },
-        "Skipping injected skill during staging",
-      );
-    }
-  }
-  return { pulledStoredTree, trees };
+        });
+      } catch (error) {
+        warnSkippedSkillSource(logger, source, error);
+        return null;
+      }
+    }),
+  );
+  return collected.filter((tree) => tree !== null);
 }
 
 async function stageCollectedTrees(
@@ -1258,25 +1483,43 @@ export async function stageInjectedSkillSources(
   let pulledStoredTree = false;
   markActiveSkillTreeStages(args.dataDir, stagedTreeHashes);
   try {
+    let sources = sortedSources;
     for (let attempt = 1; ; attempt += 1) {
       const collected = await collectInjectedSkillTrees(
         args,
         logger,
-        sortedSources,
+        sources,
+        () => {
+          pulledStoredTree = true;
+        },
       );
-      pulledStoredTree ||= collected.pulledStoredTree;
       try {
-        return await stageCollectedTrees(args, logger, collected.trees);
+        return await stageCollectedTrees(args, logger, collected);
       } catch (error) {
-        if (attempt >= MAX_STAGE_ATTEMPTS || !isSourceChangedDuringStage(error))
-          throw error;
-        logger.debug(
-          {
-            attempt,
-            reason: error instanceof Error ? error.message : String(error),
-          },
-          "Injected skill source changed during staging; retrying",
+        if (!(error instanceof InjectedSkillStageError)) throw error;
+        const failedKeys = new Set(
+          error.failures.map(({ source }) => injectedSkillSourceKey(source)),
         );
+        for (const { source } of error.failures) {
+          if (source.kind === "tree") {
+            forgetCollectedTree(storedTreeMemoKey(args.dataDir, source));
+          }
+        }
+        if (attempt < MAX_STAGE_ATTEMPTS) {
+          logger.debug(
+            { attempt, reason: error.message },
+            "Injected skill failed to stage; re-reading it and retrying",
+          );
+          continue;
+        }
+        const remaining = sources.filter(
+          (source) => !failedKeys.has(injectedSkillSourceKey(source)),
+        );
+        if (remaining.length === sources.length) throw error;
+        for (const failure of error.failures) {
+          warnSkippedSkillSource(logger, failure.source, failure.error);
+        }
+        sources = remaining;
       }
     }
   } finally {
@@ -1285,6 +1528,12 @@ export async function stageInjectedSkillSources(
       scheduleSkillStoreGc(args.dataDir, logger);
     }
   }
+}
+
+function injectedSkillSourceKey(source: HostDaemonInjectedSkillSource): string {
+  return source.kind === "tree"
+    ? `tree\0${source.name}\0${source.treeHash}\0${source.entryPath}`
+    : `path\0${source.name}\0${source.sourceRootPath}\0${source.skillFilePath}`;
 }
 
 export async function cleanupInjectedSkillStagingDirs(

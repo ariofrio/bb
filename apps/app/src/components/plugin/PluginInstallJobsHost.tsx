@@ -14,7 +14,6 @@ import {
 import {
   isActivePluginInstallJob,
   useCancelPluginInstallJob,
-  usePluginInstallJobs,
   type ActivePluginInstallJob,
 } from "@/hooks/queries/plugin-install-job-queries";
 
@@ -74,11 +73,20 @@ export function reportPluginInstallJobs({
       applyInstalledPlugin({ queryClient, plugin: job.plugin });
       void invalidatePluginList({ queryClient });
       invalidatePluginCatalogSearch({ queryClient });
-      appToast.success("Plugin installed", {
-        id,
-        description: job.plugin.name ?? job.plugin.id,
-        action: action(job.plugin.id, "app"),
-      });
+      const name = job.plugin.name ?? job.plugin.id;
+      if (job.plugin.sourceNotice === null) {
+        appToast.success("Plugin installed", {
+          id,
+          description: name,
+          action: action(job.plugin.id, "app"),
+        });
+      } else {
+        appToast.warning(`${name} installed`, {
+          id,
+          description: job.plugin.sourceNotice,
+          action: action(job.plugin.id, "app"),
+        });
+      }
     } else if (job.state === "failed") {
       appToast.error("Plugin installation failed", {
         id,
@@ -96,15 +104,17 @@ export function reportPluginInstallJobs({
   }
 }
 
-export function PluginInstallJobsHost() {
+export function PluginInstallJobsHost({
+  jobs,
+}: {
+  jobs: readonly PluginInstallJob[];
+}) {
   const action = usePluginNotificationAction();
   const queryClient = useQueryClient();
-  const { data: jobs } = usePluginInstallJobs();
   const { mutate: cancelJob } = useCancelPluginInstallJob();
   const seenStates = useRef(new Map<string, PluginInstallJobState>());
 
   useEffect(() => {
-    if (jobs === undefined) return;
     reportPluginInstallJobs({
       jobs,
       seenStates: seenStates.current,

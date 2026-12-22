@@ -5,15 +5,22 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
+import { useAtom } from "jotai";
 import type { BbDesktopInfo } from "@bb/desktop-contract";
 import type { ProviderInfo } from "@bb/domain";
 import type {
   SystemAppUpdateResult,
   SystemAppUpdateStatus,
+  SystemMobileAppReleasesResponse,
   SystemVersionResponse,
 } from "@bb/server-contract";
+import { MobilePlatformIcon } from "@bb/shared-ui/mobile-platform-icon";
+import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import {
+  RECOMMENDED_MOBILE_APP,
+  type MobileAppInstall,
+} from "@/lib/native-shell/mobile-app-update";
 import {
   RETRY_ACTION_ICON,
   UPDATE_ACTION_ICON,
@@ -21,8 +28,9 @@ import {
   type UpdateState,
 } from "@bb/domain/update-state";
 import { Button, type ButtonProps } from "@bb/shared-ui/button";
-import { usePrefersReducedMotion } from "@bb/shared-ui/hooks/use-media-query";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
 import { Icon, type IconName } from "@bb/shared-ui/icon";
+import { persistentHostIconName } from "@/lib/host-display";
 import { cn } from "@bb/shared-ui/lib/utils";
 import {
   Tooltip,
@@ -43,8 +51,8 @@ import {
   type ProviderCliIssue,
   type ProviderCliStatusEntry,
 } from "@/components/provider-cli/provider-cli-install";
+import { openProviderCliInstallLog } from "@/components/provider-cli/provider-cli-install-log";
 import {
-  openProviderCliInstallLog,
   PROVIDER_CLI_FAILURE_SUMMARIES,
   providerCliJobKey,
   type ProviderCliInstallFailure,
@@ -55,52 +63,49 @@ import {
   startAppUpdateCheck,
   subscribeAppUpdateCheck,
 } from "@/components/settings/app-update-check-store";
-import {
-  fetchLatestChangelogEntry,
-  LATEST_CHANGELOG_ENTRY,
-  RELEASE_META,
-  type ChangelogBlock,
-} from "@/components/settings/changelog-preview";
 import { openAppUpdateResultDetails } from "@/components/app-update/app-update-details-store";
 import {
   formatAppUpdateRevision,
   formatAppUpdateTarget,
   isDesktopOwnedServer,
   pendingAppUpdateResult,
-  runningThreadCountFromError,
-  runningThreadsWarning,
+  runningThreadsCaption,
+  scheduledAppUpdateCaption,
 } from "@/components/app-update/app-update-presentation";
-import {
-  ConfirmDeleteDialog,
-  ConfirmDeleteDialogContent,
-} from "@bb/shared-ui/confirm-delete-dialog";
+import { SplitButton } from "@/components/ui/split-button";
 import { appToast } from "@/components/ui/app-toast";
 import { BbLogo } from "@/components/ui/bb-logo";
-import { OverflowFade } from "@bb/shared-ui/overflow-fade";
-import { SettingsSection } from "@/components/ui/settings-section";
-import { invalidateHostProviderCliStatus } from "@/hooks/cache-owners/provider-cli-status-cache-owner";
+import {
+  SettingsSection,
+  SettingsWithControl,
+} from "@bb/shared-ui/settings-section";
+import { Switch } from "@bb/shared-ui/switch";
+import { showProviderCliUpdatesAtom } from "@/components/sidebar/sidebar-update-preferences";
+import { refreshHostProviderCliStatus } from "@/hooks/cache-owners/provider-cli-status-cache-owner";
 import { hydrateAppUpdateStatus } from "@/hooks/cache-owners/app-update-cache-owner";
 import { hydrateSystemVersionCache } from "@/hooks/cache-owners/system-version-cache-owner";
-import { useApplyAppUpdate } from "@/hooks/mutations/app-update-mutations";
+import {
+  useCancelScheduledAppUpdate,
+  useSetAutoAppUpdate,
+} from "@/hooks/mutations/app-update-mutations";
 import { useAppUpdateStatus } from "@/hooks/queries/app-update-queries";
 import { useRetryHostUpdate } from "@/hooks/mutations/host-mutations";
+import { useStartPluginUpdates } from "@/hooks/useStartPluginUpdates";
+import { useStartAppUpdate } from "@/components/app-update/useStartAppUpdate";
 import {
   useUpdateInventory,
   type UpdateInventoryMachine,
   type UpdateInventoryPlugin,
   type UpdateInventoryPlugins,
 } from "@/hooks/useUpdateInventory";
-import { usePluginUpdateCheck } from "@/hooks/queries/plugin-catalog-queries";
+import { usePluginUpdateCheck } from "@/hooks/queries/plugin-management-queries";
 import { Link } from "react-router-dom";
 import { getPluginDetailRoutePath } from "@/lib/route-paths";
 import {
   isActivePluginUpdateJob,
-  startPluginUpdate,
   usePluginUpdateJobs,
 } from "@/hooks/queries/plugin-update-job-queries";
-import { applyPluginUpdateJob } from "@/hooks/cache-owners/plugin-cache-owner";
 import { PluginIcon } from "@/components/plugin/PluginIcon";
-import { pluginAdminErrorMessage } from "@/lib/plugin-admin-error";
 import { useHostDaemon } from "@/hooks/useHostDaemon";
 import { useDesktopUpdateInfo } from "@/hooks/useDesktopUpdateInfo";
 import { copyToClipboardWithToast } from "@/lib/clipboard";
@@ -109,47 +114,22 @@ import {
   hostNeedsUpdate,
   hostUpdateIsStalled,
 } from "@/lib/host-update-status";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 import { ProviderIcon } from "@/components/plugin/ProviderIcon";
 import {
   useSystemConfig,
   useSystemProviders,
 } from "@/hooks/queries/system-queries";
+import { useMobileAppReleases } from "@/hooks/queries/system-settings-queries";
 import { sdk } from "@/lib/sdk";
-import { rawStringLocalStorage } from "@/lib/browser-storage";
-
-const CHANGELOG_URL = "https://getbb.app/changelog";
-const CHANGELOG_STALE_TIME_MS = 5 * 60_000;
-const CHANGELOG_DISMISSED_VERSION_STORAGE_KEY =
-  "bb.settings.updates.dismissed-changelog-version";
-const CHANGELOG_DISMISS_CONFIRMATION_MS = 2_000;
-const CHANGELOG_DISMISS_EXIT_MS = 180;
-
-interface ChangelogDismissal {
-  phase: "confirming" | "exiting";
-  version: string;
-}
-
-function isNewerChangelogVersion(
-  candidate: string,
-  dismissed: string,
-): boolean {
-  const versionPattern = /^\d+(?:\.\d+)*$/;
-  if (!versionPattern.test(candidate) || !versionPattern.test(dismissed)) {
-    return candidate !== dismissed;
-  }
-  const candidateParts = candidate.split(".").map(Number);
-  const dismissedParts = dismissed.split(".").map(Number);
-  const partCount = Math.max(candidateParts.length, dismissedParts.length);
-  for (let index = 0; index < partCount; index += 1) {
-    const candidatePart = candidateParts[index] ?? 0;
-    const dismissedPart = dismissedParts[index] ?? 0;
-    if (candidatePart !== dismissedPart) {
-      return candidatePart > dismissedPart;
-    }
-  }
-  return false;
-}
+import {
+  isReleaseVersion,
+  nightlyBaseVersion,
+  resolveReleaseUpdateVersion,
+  resolveSourceUpdateNotes,
+  type ReleaseVersionInput,
+} from "./release-notes-model";
+import { recordReleaseNotesOpened } from "./release-notes";
+import { ReleaseNotesPanel } from "./ReleaseNotesPanel";
 
 const BULK_RETRY_THRESHOLD = 1;
 
@@ -208,10 +188,12 @@ export function UpdateActionButton({
       onClick={onClick}
     >
       {iconPosition === "end" ? visibleLabel : null}
-      <Icon
+      <ActivityMotion
+        motion="spin"
+        active={loading}
+        icon={loading ? "Spinner" : icon}
+        iconClassName="size-3.5"
         aria-hidden
-        name={loading ? "Spinner" : icon}
-        className={cn("size-3.5", loading && "animate-spin")}
       />
       {iconPosition === "start" ? visibleLabel : null}
     </Button>
@@ -222,20 +204,37 @@ function UpdatesRow({
   leading,
   children,
   actions,
+  note = null,
 }: {
   leading: ReactNode;
   children: ReactNode;
   actions: ReactNode;
+  note?: ReactNode;
 }) {
   return (
-    <div className="@container/update-row grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-3 px-4 py-3.5 text-sm">
-      <span className="flex min-w-0 items-start gap-3">
+    <div className="@container/update-row flex min-w-0 flex-wrap items-start gap-3 px-4 py-3.5 text-sm">
+      <span className="flex min-w-48 flex-1 basis-0 items-start gap-3">
         <span className="flex h-5 w-6 shrink-0 items-center justify-center">
           {leading}
         </span>
-        {children}
+        {note === null ? (
+          children
+        ) : (
+          <span className="flex min-w-0 flex-1 flex-col gap-1">
+            {children}
+            <span className="text-xs leading-snug text-muted-foreground">
+              {note}
+            </span>
+          </span>
+        )}
       </span>
-      {actions}
+      {note === null ? (
+        actions
+      ) : (
+        <span className="flex basis-full pl-9 *:ml-0 @min-[24rem]/update-row:ml-auto @min-[24rem]/update-row:basis-auto @min-[24rem]/update-row:pl-0">
+          {actions}
+        </span>
+      )}
     </div>
   );
 }
@@ -253,12 +252,14 @@ function RowVersions({
   return (
     <span
       data-version-metadata
-      className="min-w-0 shrink text-2xs text-muted-foreground"
+      className="min-w-0 shrink text-xs break-words text-muted-foreground tabular-nums"
     >
       {current}
       {latest !== null && latest !== current ? (
         <>
-          <span className="px-1">→</span>
+          <wbr />
+          <span className="px-1 text-subtle-foreground/70">→</span>
+          <wbr />
           <span className="font-semibold text-version-upgrade">{latest}</span>
         </>
       ) : null}
@@ -271,20 +272,23 @@ function RowName({
   detail,
   current,
   latest,
+  trailing = null,
 }: {
   name: string;
   detail?: ReactNode;
   current: string | null;
   latest: string | null;
+  trailing?: ReactNode;
 }) {
   return (
     <span className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
-      <span className="w-16 shrink-0 truncate text-sm font-medium text-foreground">
+      <span className="shrink-0 truncate text-sm font-medium text-foreground @min-[28rem]/update-row:w-16">
         {name}
       </span>
-      {current === null ? null : (
-        <span className="min-w-0 basis-full @min-[28rem]/update-row:basis-auto">
+      {current === null && trailing === null ? null : (
+        <span className="inline-flex min-w-0 flex-wrap items-baseline gap-x-2">
           <RowVersions current={current} latest={latest} />
+          {trailing}
         </span>
       )}
       {detail}
@@ -306,7 +310,7 @@ function RowStateCaption({
   children: ReactNode;
 }) {
   return (
-    <span className={cn("min-w-0 text-2xs break-words", stateTextClass(state))}>
+    <span className={cn("min-w-0 text-xs break-words", stateTextClass(state))}>
       {children}
     </span>
   );
@@ -408,7 +412,12 @@ function RowStateControl({
           onClick={onClick}
         >
           {loading ? (
-            <Icon aria-hidden name="Loading" className="size-3 animate-spin" />
+            <ActivityMotion
+              motion="spin"
+              icon="Loading"
+              iconClassName="size-3"
+              aria-hidden
+            />
           ) : (
             buttonLeading
           )}
@@ -443,12 +452,13 @@ function RowStateControl({
       data-update-state={state}
       className="flex size-7 shrink-0 items-center justify-center"
     >
-      <Icon
+      <ActivityMotion
+        motion="spin"
+        active={spin}
         aria-hidden
-        name={icon}
-        className={cn(
+        icon={icon}
+        iconClassName={cn(
           "size-4",
-          spin && "animate-spin",
           presentation.tone === "muted" &&
             (state === "up-to-date" ? "text-input" : "text-subtle-foreground"),
           presentation.tone === "error" && "text-destructive",
@@ -482,335 +492,54 @@ function RowActions({ children }: { children: ReactNode }) {
   );
 }
 
-const CHANGELOG_INLINE_COMPONENTS: Components = {
-  p: ({ children }) => <>{children}</>,
-  img: ({ src, alt }) => (
-    <img
-      src={src}
-      alt={alt}
-      loading="lazy"
-      className="mt-4 h-auto w-full rounded-lg"
-    />
-  ),
-  a: ({ children, href }) => (
-    <a
-      href={href}
-      target="_blank"
-      rel="noreferrer"
-      className="text-foreground underline decoration-border underline-offset-2 hover:decoration-foreground"
-      onClick={(event) => {
-        event.preventDefault();
-        if (href !== undefined) {
-          openUrlInExternalBrowser(href);
-        }
-      }}
-    >
-      {children}
-    </a>
-  ),
-  code: ({ children }) => (
-    <code className="rounded bg-muted px-1 py-0.5 font-mono text-foreground">
-      {children}
-    </code>
-  ),
-  strong: ({ children }) => (
-    <strong className="font-semibold text-foreground">{children}</strong>
-  ),
-};
-
-function ChangelogInline({ text }: { text: string }) {
-  return (
-    <ReactMarkdown components={CHANGELOG_INLINE_COMPONENTS} skipHtml>
-      {text}
-    </ReactMarkdown>
-  );
-}
-
-function ChangelogBlocks({
-  blocks,
-  lede = false,
-}: {
-  blocks: ChangelogBlock[];
-  lede?: boolean;
-}) {
-  return blocks.map((block, index) =>
-    block.kind === "list" ? (
-      <ul key={index} className="mt-2.5 space-y-1.5">
-        {block.items.map((item) => (
-          <li
-            key={item}
-            className="relative pl-4 text-sm leading-normal text-muted-foreground before:absolute before:left-0 before:top-2 before:size-1 before:rounded-sm before:bg-border"
-          >
-            <ChangelogInline text={item} />
-          </li>
-        ))}
-      </ul>
-    ) : (
-      <p
-        key={index}
-        className={cn(
-          "mt-2.5 text-sm leading-relaxed text-muted-foreground first:mt-0",
-          lede && "text-foreground/80",
-        )}
-      >
-        <ChangelogInline text={block.text} />
-      </p>
-    ),
-  );
-}
-
-export function ChangelogPreviewCard() {
-  const changelogQuery = useQuery({
-    queryKey: ["updates", "changelog", "latest"],
-    queryFn: ({ signal }) => fetchLatestChangelogEntry(fetch, signal),
-    placeholderData: LATEST_CHANGELOG_ENTRY ?? undefined,
-    retry: false,
-    staleTime: CHANGELOG_STALE_TIME_MS,
-  });
-  const entry = changelogQuery.data ?? LATEST_CHANGELOG_ENTRY;
-  const [dismissedVersion, setDismissedVersion] = useState(() =>
-    rawStringLocalStorage.getItem(CHANGELOG_DISMISSED_VERSION_STORAGE_KEY, ""),
-  );
-  const [dismissal, setDismissal] = useState<ChangelogDismissal | null>(null);
-  const prefersReducedMotion = usePrefersReducedMotion();
-  const releaseBodyRef = useRef<HTMLDivElement>(null);
-  const [moreBelow, setMoreBelow] = useState(false);
-  const syncFade = (node: HTMLDivElement | null) => {
-    if (node === null) {
-      return;
-    }
-    setMoreBelow(node.scrollTop + node.clientHeight < node.scrollHeight - 1);
-  };
-  useEffect(() => {
-    syncFade(releaseBodyRef.current);
-  }, [entry]);
-  useEffect(() => {
-    if (dismissal?.phase !== "confirming") {
-      return;
-    }
-    const timeoutId = window.setTimeout(() => {
-      setDismissal((current) =>
-        current?.version === dismissal.version
-          ? { ...current, phase: "exiting" }
-          : current,
-      );
-    }, CHANGELOG_DISMISS_CONFIRMATION_MS);
-    return () => window.clearTimeout(timeoutId);
-  }, [dismissal]);
-  useEffect(() => {
-    if (dismissal?.phase !== "exiting") {
-      return;
-    }
-    const dismissedEntryVersion = dismissal.version;
-    const timeoutId = window.setTimeout(
-      () => {
-        setDismissedVersion(dismissedEntryVersion);
-        setDismissal((current) =>
-          current?.version === dismissedEntryVersion ? null : current,
-        );
-      },
-      prefersReducedMotion ? 0 : CHANGELOG_DISMISS_EXIT_MS,
-    );
-    return () => window.clearTimeout(timeoutId);
-  }, [dismissal, prefersReducedMotion]);
-  if (entry === null) {
-    return null;
-  }
-  if (
-    dismissedVersion.length > 0 &&
-    (changelogQuery.dataUpdatedAt === 0 ||
-      !isNewerChangelogVersion(entry.version, dismissedVersion))
-  ) {
-    return null;
-  }
-  const releaseMeta = RELEASE_META[entry.version];
-  const dismissalPhase =
-    dismissal?.version === entry.version ? dismissal.phase : "visible";
-  const releaseVisible = dismissalPhase === "visible";
-  return (
-    <div
-      data-updates-domain="changelog"
-      data-changelog-dismiss-phase={dismissalPhase}
-      className={cn(
-        "grid transition-[grid-template-rows,margin,opacity,transform] duration-[180ms] ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none [&>section]:min-h-0 [&>section]:overflow-hidden",
-        dismissalPhase === "exiting"
-          ? "-mb-6 grid-rows-[0fr] -translate-y-1 opacity-0"
-          : "grid-rows-[1fr] translate-y-0 opacity-100",
-      )}
-    >
-      <section className="overflow-hidden rounded-lg border border-border bg-card">
-        <div
-          data-changelog-release-panel
-          aria-hidden={!releaseVisible}
-          className={cn(
-            "grid transition-[grid-template-rows,opacity] duration-[180ms] ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none",
-            releaseVisible
-              ? "grid-rows-[1fr] opacity-100"
-              : "pointer-events-none grid-rows-[0fr] opacity-0",
-          )}
-        >
-          <div className="min-h-0 overflow-hidden">
-            <article data-changelog-preview className="min-w-0 p-4 sm:p-5">
-              <div
-                data-changelog-header
-                className="flex min-w-0 items-center justify-between gap-4"
-              >
-                <h2 className="min-w-0">
-                  <span
-                    data-changelog-label
-                    className="inline-flex rounded-sm border border-border bg-muted/40 px-2.5 py-1 text-xs font-medium leading-none text-muted-foreground"
-                  >
-                    What's new
-                  </span>
-                </h2>
-                {releaseVisible ? (
-                  <Tooltip delayDuration={300} disableHoverableContent>
-                    <TooltipTrigger asChild>
-                      <Button
-                        data-changelog-dismiss
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        className="size-7 text-muted-foreground hover:text-foreground"
-                        aria-label={`Dismiss bb ${entry.version} changelog preview`}
-                        onClick={() => {
-                          rawStringLocalStorage.setItem(
-                            CHANGELOG_DISMISSED_VERSION_STORAGE_KEY,
-                            entry.version,
-                          );
-                          setDismissal({
-                            phase: "confirming",
-                            version: entry.version,
-                          });
-                        }}
-                      >
-                        <Icon aria-hidden name="X" className="size-3.5" />
-                      </Button>
-                    </TooltipTrigger>
-                    <TooltipContent side="bottom">Dismiss</TooltipContent>
-                  </Tooltip>
-                ) : null}
-              </div>
-              {releaseMeta === undefined ? null : (
-                <div className="mt-4 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-                  <span
-                    data-changelog-version={entry.version}
-                    className="inline-flex rounded-full border border-border bg-muted/30 px-2.5 py-1 font-mono text-xs font-semibold leading-none tracking-tight text-foreground"
-                  >
-                    {entry.version}
-                  </span>
-                  <span className="text-xs text-muted-foreground">
-                    {releaseMeta.date}
-                  </span>
-                </div>
-              )}
-
-              <div
-                className={cn(
-                  "relative min-w-0",
-                  releaseMeta === undefined ? "mt-4" : "mt-3",
-                )}
-              >
-                <div
-                  ref={releaseBodyRef}
-                  data-changelog-release-scroll
-                  onScroll={(event) => syncFade(event.currentTarget)}
-                  className="max-h-56 overflow-y-auto pr-3"
-                >
-                  <h3 className="text-lg font-semibold leading-snug tracking-tight text-foreground">
-                    {releaseMeta?.headline ?? entry.version}
-                  </h3>
-                  {entry.lede.length === 0 ? null : (
-                    <div className="mt-2">
-                      <ChangelogBlocks blocks={entry.lede} lede />
-                    </div>
-                  )}
-                  {entry.sections.map((section) => (
-                    <div key={section.title} className="mt-4">
-                      <h4 className="text-sm font-semibold leading-snug text-foreground">
-                        {section.title}
-                      </h4>
-                      <ChangelogBlocks blocks={section.blocks} />
-                    </div>
-                  ))}
-                </div>
-                {moreBelow ? <OverflowFade placement="below" inset /> : null}
-              </div>
-            </article>
-            <div
-              data-changelog-footer
-              className="flex items-center justify-end border-t border-foreground bg-foreground px-4 py-2.5 text-background sm:px-5"
-            >
-              <button
-                type="button"
-                disabled={!releaseVisible}
-                aria-label={`Open the full bb ${entry.version} changelog`}
-                onClick={() =>
-                  openUrlInExternalBrowser(
-                    `${CHANGELOG_URL}#${entry.version.replaceAll(".", "-")}`,
-                  )
-                }
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm text-xs font-semibold text-background underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-background"
-              >
-                Full changelog
-                <Icon aria-hidden name="ExternalLink" className="size-3.5" />
-              </button>
-            </div>
-          </div>
-        </div>
-        <div
-          data-changelog-dismiss-confirmation
-          role="status"
-          aria-live="polite"
-          aria-hidden={releaseVisible}
-          className={cn(
-            "grid transition-[grid-template-rows,opacity] duration-[180ms] ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none",
-            releaseVisible
-              ? "pointer-events-none grid-rows-[0fr] opacity-0"
-              : "grid-rows-[1fr] opacity-100",
-          )}
-        >
-          <div className="min-h-0 overflow-hidden">
-            <div className="p-4 text-center sm:p-5">
-              <div className="mx-auto max-w-sm">
-                <div className="flex items-center justify-center gap-2">
-                  <Icon
-                    aria-hidden
-                    name="CircleCheck"
-                    className="size-4 text-muted-foreground"
-                  />
-                  <span className="inline-flex rounded-full border border-border bg-muted/30 px-2.5 py-1 font-mono text-xs font-semibold leading-none tracking-tight text-foreground">
-                    {entry.version}
-                  </span>
-                </div>
-                <h3 className="mt-3 text-lg font-semibold leading-snug tracking-tight text-foreground">
-                  You're all caught up
-                </h3>
-                <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
-                  We'll show the next bb release here.
-                </p>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-    </div>
-  );
-}
-
 interface BbAppUpdateRowsProps {
   name?: string;
   systemVersion: SystemVersionResponse | undefined;
   appUpdate?: SystemAppUpdateStatus | undefined;
   applyPending?: boolean;
+  cancelScheduledPending?: boolean;
   desktopInfo: BbDesktopInfo | null;
   isDesktop: boolean;
   onApplyAppUpdate?: (() => void) | null;
+  onCancelScheduledAppUpdate?: (() => void) | null;
   onRetryAppCheck?: (() => void) | null;
   onRelaunchDesktop: (() => void) | null;
   onRetryDesktop: (() => void) | null;
   onShowAppUpdateResult?: ((result: SystemAppUpdateResult) => void) | null;
   isChecking?: boolean;
+  releaseNotes?: ReleaseNotesToggle | null;
+}
+
+export interface ReleaseNotesToggle {
+  version: string;
+  panelId: string;
+  expanded: boolean;
+  onToggle: () => void;
+}
+
+function ReleaseNotesToggleButton({
+  version,
+  panelId,
+  expanded,
+  onToggle,
+}: ReleaseNotesToggle) {
+  return (
+    <button
+      type="button"
+      aria-expanded={expanded}
+      aria-controls={expanded ? panelId : undefined}
+      aria-label={`Changelog for bb ${version}`}
+      className="inline-flex w-fit shrink-0 cursor-pointer items-center gap-0.5 rounded-sm text-xs text-muted-foreground underline decoration-border underline-offset-4 hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none aria-expanded:text-foreground"
+      onClick={onToggle}
+    >
+      Changelog
+      <Icon
+        aria-hidden
+        name="ChevronRight"
+        className={cn("size-3 transition-transform", expanded && "rotate-90")}
+      />
+    </button>
+  );
 }
 
 export function BbAppUpdateRows({
@@ -818,15 +547,22 @@ export function BbAppUpdateRows({
   systemVersion,
   appUpdate,
   applyPending = false,
+  cancelScheduledPending = false,
   desktopInfo,
   isDesktop,
   onApplyAppUpdate = null,
+  onCancelScheduledAppUpdate = null,
   onRetryAppCheck = null,
   onRelaunchDesktop,
   onRetryDesktop,
   onShowAppUpdateResult = null,
   isChecking = false,
+  releaseNotes = null,
 }: BbAppUpdateRowsProps) {
+  const notesLink =
+    releaseNotes === null ? null : (
+      <ReleaseNotesToggleButton {...releaseNotes} />
+    );
   const settledStatus = isChecking ? (
     <RowStateControl live state="in-progress" />
   ) : (
@@ -852,7 +588,7 @@ export function BbAppUpdateRows({
       actions={<RowActions>{indicator}</RowActions>}
     >
       <span className="flex min-w-0 flex-1 flex-col">
-        <span className="flex min-w-0 flex-col gap-1 @min-[28rem]/update-row:flex-row @min-[28rem]/update-row:items-baseline @min-[28rem]/update-row:gap-2">
+        <span className="flex min-w-0 flex-col gap-1 @min-[28rem]/update-row:flex-row @min-[28rem]/update-row:flex-wrap @min-[28rem]/update-row:items-baseline @min-[28rem]/update-row:gap-x-2">
           {name}
           {caption}
         </span>
@@ -866,7 +602,12 @@ export function BbAppUpdateRows({
   );
   if (isDesktop && desktopInfo === null) {
     return row(
-      <RowName name={rowName} current={null} latest={null} />,
+      <RowName
+        name={rowName}
+        current={null}
+        latest={null}
+        trailing={notesLink}
+      />,
       <RowStateControl live state="in-progress" />,
     );
   }
@@ -876,7 +617,12 @@ export function BbAppUpdateRows({
       desktopInfo.pendingVersion ?? desktopInfo.latestVersion;
     const latest = desktopInfo.updateAvailable ? pendingVersion : null;
     const name = (
-      <RowName name={rowName} current={desktopInfo.version} latest={latest} />
+      <RowName
+        name={rowName}
+        current={desktopInfo.version}
+        latest={latest}
+        trailing={notesLink}
+      />
     );
 
     if (desktopInfo.updateDownloaded) {
@@ -884,7 +630,6 @@ export function BbAppUpdateRows({
         name,
         <RowStateControl
           state="restart-required"
-          buttonLeading={<BbLogo className="size-3" />}
           buttonLabel="Relaunch"
           actionLabel="Relaunch bb to finish updating"
           onClick={() => onRelaunchDesktop?.()}
@@ -954,10 +699,13 @@ export function BbAppUpdateRows({
         installKind={systemVersion?.installKind ?? null}
         status={appUpdate}
         applyPending={applyPending}
+        cancelScheduledPending={cancelScheduledPending}
         settledStatus={settledStatus}
         unavailableCheckControl={unavailableCheckControl}
         row={row}
+        trailing={notesLink}
         onApply={onApplyAppUpdate}
+        onCancelScheduled={onCancelScheduledAppUpdate}
         onShowResult={onShowAppUpdateResult}
       />
     );
@@ -965,7 +713,12 @@ export function BbAppUpdateRows({
 
   if (systemVersion === undefined) {
     return row(
-      <RowName name={rowName} current={null} latest={null} />,
+      <RowName
+        name={rowName}
+        current={null}
+        latest={null}
+        trailing={notesLink}
+      />,
       <RowStateControl state="in-progress" />,
     );
   }
@@ -975,7 +728,7 @@ export function BbAppUpdateRows({
       <RowName
         name={rowName}
         detail={
-          <span className="shrink-0 text-2xs text-muted-foreground">
+          <span className="shrink-0 text-xs text-muted-foreground">
             Source checkout
           </span>
         }
@@ -985,6 +738,7 @@ export function BbAppUpdateRows({
             : systemVersion.currentCommit.slice(0, 7)
         }
         latest={null}
+        trailing={notesLink}
       />,
       null,
     );
@@ -998,7 +752,7 @@ export function BbAppUpdateRows({
       name={rowName}
       detail={
         systemVersion.updateAvailable && !desktopHostedServer ? (
-          <span className="hidden truncate font-mono text-2xs text-muted-foreground sm:inline">
+          <span className="hidden truncate font-mono text-xs text-muted-foreground sm:inline">
             {systemVersion.upgradeCommand}
           </span>
         ) : undefined
@@ -1007,6 +761,7 @@ export function BbAppUpdateRows({
       latest={
         systemVersion.updateAvailable ? systemVersion.latestVersion : null
       }
+      trailing={notesLink}
     />
   );
 
@@ -1046,6 +801,37 @@ export function BbAppUpdateRows({
   return row(name, settledStatus);
 }
 
+function ScheduledUpdateSplitButton({
+  updateNowPending,
+  onUpdateNow,
+  skipPending,
+  onSkip,
+}: {
+  updateNowPending: boolean;
+  onUpdateNow: () => void;
+  skipPending: boolean;
+  onSkip: () => void;
+}) {
+  return (
+    <SplitButton
+      className="h-6 px-2 text-xs"
+      disabled={updateNowPending}
+      primaryAction={{ label: "Update now", onSelect: onUpdateNow }}
+      primaryTooltip="Restart into the update without waiting for threads"
+      triggerLabel="More update options"
+      mobileTitle="Update bb"
+      secondaryActions={[
+        {
+          id: "skip-version",
+          label: "Skip this version",
+          disabled: skipPending,
+          onSelect: onSkip,
+        },
+      ]}
+    />
+  );
+}
+
 type BbAppRowRenderer = (
   name: ReactNode,
   indicator: ReactNode,
@@ -1058,20 +844,26 @@ function InAppUpdateRow({
   status,
   installKind,
   applyPending,
+  cancelScheduledPending,
   settledStatus,
   unavailableCheckControl,
   row,
+  trailing,
   onApply,
+  onCancelScheduled,
   onShowResult,
 }: {
   name: string;
   status: SystemAppUpdateStatus;
   installKind: SystemVersionResponse["installKind"];
   applyPending: boolean;
+  cancelScheduledPending: boolean;
   settledStatus: ReactNode;
   unavailableCheckControl: ReactNode;
   row: BbAppRowRenderer;
+  trailing: ReactNode;
   onApply: (() => void) | null;
+  onCancelScheduled: (() => void) | null;
   onShowResult: ((result: SystemAppUpdateResult) => void) | null;
 }) {
   const available = status.available;
@@ -1080,13 +872,14 @@ function InAppUpdateRow({
       name={rowName}
       detail={
         installKind === "source" ? (
-          <span className="shrink-0 text-2xs text-muted-foreground">
+          <span className="shrink-0 text-xs text-muted-foreground">
             Source checkout
           </span>
         ) : undefined
       }
       current={formatAppUpdateRevision(status.current)}
       latest={available === null ? null : formatAppUpdateTarget(available)}
+      trailing={trailing}
     />
   );
   const activity = status.activity;
@@ -1104,6 +897,25 @@ function InAppUpdateRow({
       <RowStateCaption state="in-progress">Restarting</RowStateCaption>,
     );
   }
+  if (status.scheduled != null) {
+    return row(
+      name,
+      onCancelScheduled === null || onApply === null ? null : (
+        <ScheduledUpdateSplitButton
+          updateNowPending={applyPending}
+          onUpdateNow={onApply}
+          skipPending={cancelScheduledPending}
+          onSkip={onCancelScheduled}
+        />
+      ),
+      <RowStateCaption state="update-available">
+        {scheduledAppUpdateCaption(
+          status.runningThreadCount,
+          status.scheduled.requiredIdleMs,
+        )}
+      </RowStateCaption>,
+    );
+  }
 
   const failedResult = pendingAppUpdateResult(status);
   const failure =
@@ -1114,6 +926,9 @@ function InAppUpdateRow({
     available === null || status.blocked !== null || onApply === null ? null : (
       <RowStateControl
         state={failure === null ? "update-available" : "failed"}
+        buttonLeading={
+          <Icon aria-hidden name={UPDATE_ACTION_ICON} className="size-3" />
+        }
         buttonLabel={failure === null ? "Update" : undefined}
         actionIcon={
           failure === null ? undefined : (RETRY_ACTION_ICON as IconName)
@@ -1149,7 +964,23 @@ function InAppUpdateRow({
     );
   }
   if (updateButton !== null) {
-    return row(name, updateButton);
+    const captions = [
+      status.autoUpdate && status.availableSkipped
+        ? "Skipped until a newer version"
+        : null,
+      status.runningThreadCount > 0
+        ? runningThreadsCaption(status.runningThreadCount)
+        : null,
+    ].filter((caption) => caption !== null);
+    return row(
+      name,
+      updateButton,
+      captions.length === 0 ? undefined : (
+        <RowStateCaption state="update-available">
+          {captions.join(" · ")}
+        </RowStateCaption>
+      ),
+    );
   }
   return row(
     name,
@@ -1298,18 +1129,36 @@ const UPDATER_NAMES: Record<string, string> = {
   pnpm: "pnpm",
 };
 
-export function providerCliUpdaterName(
-  status: ProviderCliStatusEntry["status"],
-): string | null {
-  const command = status.installAction?.command.trim().split(/\s+/u)[0];
-  if (command === undefined || command.length === 0) {
-    return null;
-  }
-  const executable = (command.split(/[\\/]/u).pop() ?? command).replace(
+function executableBaseName(path: string): string {
+  return (path.split(/[\\/]/u).pop() ?? path).replace(
     /\.(?:exe|cmd|bat)$/iu,
     "",
   );
-  if (executable === status.executableName) {
+}
+
+function firstShellWord(command: string): string | null {
+  const word = /^(?:'[^']*'|\\'|[^\s'])+/u.exec(command.trim())?.[0];
+  return word === undefined
+    ? null
+    : word.replace(
+        /'([^']*)'|\\(')/gu,
+        (_match, quoted: string | undefined, escaped: string | undefined) =>
+          quoted ?? escaped ?? "",
+      );
+}
+
+export function providerCliUpdaterName(
+  status: ProviderCliStatusEntry["status"],
+): string | null {
+  const command =
+    status.installAction === null
+      ? null
+      : firstShellWord(status.installAction.command);
+  if (command === null || command.length === 0) {
+    return null;
+  }
+  const executable = executableBaseName(command);
+  if (executable === executableBaseName(status.executableName)) {
     return "Built-in updater";
   }
   return UPDATER_NAMES[executable] ?? executable;
@@ -1355,9 +1204,10 @@ function ProviderAvatar({
             className={cn("size-3.5", manual && "opacity-60")}
           />
           {item.activity === "running" ? (
-            <span
+            <ActivityMotion
+              motion="spin"
               aria-hidden
-              className="absolute -inset-0.5 animate-spin rounded-full border-2 border-transparent border-t-foreground motion-reduce:animate-none"
+              className="absolute -inset-0.5 rounded-full border-2 border-transparent border-t-foreground"
             />
           ) : null}
           {item.failure !== null ? (
@@ -1401,12 +1251,12 @@ function ProviderDetailRow({
   return (
     <div
       data-provider-row={item.provider}
-      className="grid min-h-8 min-w-0 grid-cols-[1rem_minmax(0,1fr)_auto] items-center gap-x-2.5 text-sm"
+      className="grid min-h-8 min-w-0 grid-cols-[1rem_minmax(0,1fr)_auto] items-start gap-x-2.5 py-1.5 text-sm"
     >
       <span
         data-provider-icon={item.provider}
         aria-hidden
-        className="flex size-3.5 shrink-0 items-center justify-center"
+        className="flex h-5 w-3.5 shrink-0 items-center justify-center"
       >
         <ProviderIcon
           providerKind="agent"
@@ -1423,7 +1273,7 @@ function ProviderDetailRow({
           latest={issue !== null ? status.latestVersion : null}
         />
       </span>
-      <span className="flex shrink-0 items-center justify-end gap-1.5">
+      <span className="flex h-5 shrink-0 items-center justify-end gap-1.5">
         {state === "update-manually" ? (
           <span className="text-xs text-subtle-foreground">
             {UPDATE_STATE_PRESENTATION["update-manually"].label}
@@ -1631,19 +1481,19 @@ export function MachineUpdateRow({
     <div data-updates-machine={host.id}>
       <div
         className={cn(
-          "relative grid min-h-12 min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-2 text-sm",
+          "relative grid min-h-12 min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-3 px-4 py-3.5 text-sm",
           expandable && "hover:bg-state-hover",
         )}
       >
-        <span className="flex min-w-0 items-center gap-3">
+        <span className="flex min-w-0 items-start gap-3">
           <span className="flex h-5 w-6 shrink-0 items-center justify-center">
             <Icon
               aria-hidden
-              name="Laptop"
+              name={persistentHostIconName(host)}
               className="size-4 text-muted-foreground"
             />
           </span>
-          <span className="flex min-w-0 items-baseline gap-2">
+          <span className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
             {expandable ? (
               <button
                 type="button"
@@ -1670,7 +1520,7 @@ export function MachineUpdateRow({
             ))}
           </span>
         </span>
-        <span className="relative z-10 flex min-w-0 items-center justify-end gap-2">
+        <span className="relative z-10 flex h-5 min-w-0 items-center justify-end gap-2">
           <MachineRowNote
             machine={machine}
             daemon={daemon}
@@ -1735,12 +1585,139 @@ export function MachineUpdateRow({
   );
 }
 
+interface AutoAppUpdatePreference {
+  label: string;
+  checked: boolean;
+  onCheckedChange: (enabled: boolean) => void;
+}
+
+const SHOW_PROVIDER_CLI_UPDATES_LABEL =
+  "Show provider CLI updates in the sidebar";
+
+export function UpdatePreferencesSection({
+  autoAppUpdate,
+  showProviderCliUpdates,
+  onShowProviderCliUpdatesChange,
+}: {
+  autoAppUpdate: AutoAppUpdatePreference | null;
+  showProviderCliUpdates: boolean;
+  onShowProviderCliUpdatesChange: (show: boolean) => void;
+}) {
+  return (
+    <SettingsSection title="Update preferences">
+      <div className="space-y-5">
+        {autoAppUpdate === null ? null : (
+          <SettingsWithControl
+            label={autoAppUpdate.label}
+            description="Checks every hour and restarts bb into a new version once no thread has run for 15 minutes."
+          >
+            <Switch
+              checked={autoAppUpdate.checked}
+              onCheckedChange={autoAppUpdate.onCheckedChange}
+              aria-label={autoAppUpdate.label}
+            />
+          </SettingsWithControl>
+        )}
+        <SettingsWithControl
+          label={SHOW_PROVIDER_CLI_UPDATES_LABEL}
+          description="Turn this off if your agent CLIs are updated outside bb. This page still lists their updates."
+        >
+          <Switch
+            checked={showProviderCliUpdates}
+            onCheckedChange={onShowProviderCliUpdatesChange}
+            aria-label={SHOW_PROVIDER_CLI_UPDATES_LABEL}
+          />
+        </SettingsWithControl>
+      </div>
+    </SettingsSection>
+  );
+}
+
+export function MobileAppUpdateRow({
+  install,
+  androidRelease,
+  checkingAndroidRelease,
+}: {
+  install: MobileAppInstall;
+  androidRelease: SystemMobileAppReleasesResponse["android"];
+  checkingAndroidRelease: boolean;
+}) {
+  const newerAndroidBuild =
+    install.platform === "android" &&
+    androidRelease !== null &&
+    install.androidVersionCode !== null &&
+    install.androidVersionCode < androidRelease.versionCode
+      ? `build ${String(androidRelease.versionCode)}`
+      : null;
+  const openDownload = () => openUrlInExternalBrowser(install.downloadUrl);
+  return (
+    <div data-updates-domain="mobile-app">
+      <UpdatesRow
+        note={
+          install.updateNeeded
+            ? `${RECOMMENDED_MOBILE_APP.updateReason} ${RECOMMENDED_MOBILE_APP.updateBenefit}`
+            : install.platform === "ios"
+              ? "TestFlight installs new versions of the bb app."
+              : null
+        }
+        leading={
+          <span data-bb-update-role="mobile-app" aria-hidden>
+            <MobilePlatformIcon platform={install.platform} />
+          </span>
+        }
+        actions={
+          <RowActions>
+            {install.updateNeeded ? (
+              <RowStateControl
+                state="update-available"
+                buttonLabel="Get the latest app"
+                actionLabel="Open the bb app download"
+                onClick={openDownload}
+              />
+            ) : newerAndroidBuild !== null ? (
+              <RowStateControl
+                state="update-available"
+                actionIcon="Download"
+                actionLabel="Download the latest Android app"
+                actionTooltip="Download"
+                onClick={openDownload}
+              />
+            ) : install.platform === "ios" ? (
+              <UpdateActionButton
+                label="Open the bb app in TestFlight"
+                icon="ExternalLink"
+                iconPosition="end"
+                visibleLabel="Open TestFlight"
+                className="-ml-2.5 @min-[24rem]/update-row:ml-0"
+                onClick={openDownload}
+              />
+            ) : checkingAndroidRelease ? (
+              <RowStateControl live state="in-progress" />
+            ) : androidRelease === null ||
+              install.androidVersionCode === null ? (
+              <RowStateControl state="latest-unknown" />
+            ) : (
+              <RowStateControl state="up-to-date" />
+            )}
+          </RowActions>
+        }
+      >
+        <RowName
+          name="Mobile"
+          current={install.label}
+          latest={newerAndroidBuild}
+        />
+      </UpdatesRow>
+    </div>
+  );
+}
+
 export function BbUpdatesCard({ children }: { children: ReactNode }) {
   return (
     <section aria-label="bb" data-updates-domain="bb">
-      <div className="overflow-hidden rounded-lg border border-border bg-card">
+      <SettingsSection title="bb" bodyClassName="overflow-hidden p-0">
         <div className="divide-y divide-border">{children}</div>
-      </div>
+      </SettingsSection>
     </section>
   );
 }
@@ -1803,7 +1780,12 @@ function BulkUpdateProgress({ remainingJobs }: { remainingJobs: number }) {
       data-updates-progress
       className="flex h-7 items-center gap-1.5 text-xs text-subtle-foreground"
     >
-      <Icon aria-hidden name="Loading" className="size-3.5 animate-spin" />
+      <ActivityMotion
+        motion="spin"
+        icon="Loading"
+        iconClassName="size-3.5"
+        aria-hidden
+      />
       {batch.total > 1 && batch.remaining === remainingJobs
         ? `Updating ${batch.total - remainingJobs + 1} of ${batch.total}`
         : "Updating"}
@@ -1918,13 +1900,13 @@ export function ProviderCliUpdatesSection({
             className="flex min-h-12 items-center gap-3 px-4 py-2 text-sm text-muted-foreground"
           >
             <span className="flex h-5 w-6 shrink-0 items-center justify-center">
-              <Icon
+              <ActivityMotion
+                motion="spin"
+                active={summary.checking}
+                icon={summary.checking ? "Loading" : "CircleCheck"}
+                className="text-input"
+                iconClassName="size-4"
                 aria-hidden
-                name={summary.checking ? "Loading" : "CircleCheck"}
-                className={cn(
-                  "size-4 text-input",
-                  summary.checking && "animate-spin",
-                )}
               />
             </span>
             {summary.message}
@@ -2022,11 +2004,11 @@ function PluginUpdateRow({
   const { plugin } = item;
   const name = pluginDisplayName(item);
   const failure =
-    item.kind === "update" ? plugin.updateState.lastFailure : null;
+    item.kind === "update" ? (plugin.update.lastFailure ?? null) : null;
   return (
     <div
       data-plugin-update-row={plugin.id}
-      className="grid min-h-12 min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-2 text-sm"
+      className="grid min-h-12 min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-3 px-4 py-3.5 text-sm"
     >
       <Link
         to={getPluginDetailRoutePath({
@@ -2039,7 +2021,7 @@ function PluginUpdateRow({
           <PluginIcon
             pluginId={plugin.id}
             icon={plugin.icon}
-            compactIconUrl={plugin.compactIconUrl}
+            compactIconUrl={plugin.iconUrl}
             className="size-4 text-muted-foreground"
           />
         </span>
@@ -2052,7 +2034,7 @@ function PluginUpdateRow({
             latest={item.kind === "update" ? item.version : null}
           />
           {item.kind === "blocked" ? (
-            <span className="basis-full text-2xs break-words text-subtle-foreground">
+            <span className="basis-full text-xs break-words text-subtle-foreground">
               {blockedPluginReason(item)}
             </span>
           ) : null}
@@ -2062,7 +2044,7 @@ function PluginUpdateRow({
         {updating ? (
           <RowStateControl live state="in-progress" />
         ) : item.kind === "blocked" ? (
-          <span className="text-2xs font-semibold text-subtle-foreground">
+          <span className="text-xs font-semibold text-subtle-foreground">
             Blocked
           </span>
         ) : failure !== null ? (
@@ -2149,10 +2131,13 @@ export function PluginUpdatesSection({
             className="flex min-h-12 items-center gap-3 px-4 py-2 text-sm text-muted-foreground"
           >
             <span className="flex h-5 w-6 shrink-0 items-center justify-center">
-              <Icon
+              <ActivityMotion
+                motion="spin"
+                active={checking}
+                icon={checking ? "Loading" : "CircleCheck"}
+                className="text-input"
+                iconClassName="size-4"
                 aria-hidden
-                name={checking ? "Loading" : "CircleCheck"}
-                className={cn("size-4 text-input", checking && "animate-spin")}
               />
             </span>
             {checking
@@ -2206,13 +2191,30 @@ function useNow(intervalMs: number): number {
   return now;
 }
 
-interface UpdatesSettingsSectionProps {
-  showChangelogPreview?: boolean;
+function resolveReleaseNotesVersion(input: ReleaseVersionInput): string | null {
+  const target = resolveReleaseUpdateVersion(input);
+  if (target !== null) {
+    return target;
+  }
+  const installed = input.isDesktop
+    ? (input.desktopInfo?.version ?? null)
+    : (input.appUpdate?.current.version ??
+      input.systemVersion?.currentVersion ??
+      null);
+  return installed !== null &&
+    (isReleaseVersion(installed) || nightlyBaseVersion(installed) !== null)
+    ? installed
+    : null;
 }
 
-export function UpdatesSettingsSection({
-  showChangelogPreview = false,
-}: UpdatesSettingsSectionProps = {}) {
+type ReleaseNotesRow = "server" | "desktop";
+
+const RELEASE_NOTES_PANEL_IDS: Record<ReleaseNotesRow, string> = {
+  server: "updates-release-notes-server",
+  desktop: "updates-release-notes-desktop",
+};
+
+export function UpdatesSettingsSection() {
   const queryClient = useQueryClient();
   const inventory = useUpdateInventory();
   const { localDaemonHostId } = useHostDaemon();
@@ -2227,11 +2229,18 @@ export function UpdatesSettingsSection({
   const { failuresByJobKey, queuedJobKeys, runningJobKey, startInstall } =
     useProviderCliInstallRunner();
   const appUpdateStatus = useAppUpdateStatus();
-  const applyAppUpdate = useApplyAppUpdate();
-  const [confirmingAppUpdateThreads, setConfirmingAppUpdateThreads] = useState<
-    number | null
-  >(null);
+  const appUpdateStart = useStartAppUpdate();
+  const setAutoAppUpdate = useSetAutoAppUpdate();
+  const [showProviderCliUpdates, setShowProviderCliUpdates] = useAtom(
+    showProviderCliUpdatesAtom,
+  );
+  const cancelScheduledAppUpdate = useCancelScheduledAppUpdate();
   const appUpdate = appUpdateStatus.data;
+  const [openReleaseNotes, setOpenReleaseNotes] =
+    useState<ReleaseNotesRow | null>(null);
+  const mobileAppReleases = useMobileAppReleases({
+    enabled: inventory.mobileApp?.platform === "android",
+  });
   const pluginUpdateCheck = usePluginUpdateCheck(null, {
     enabled: inventory.plugins !== null,
   });
@@ -2241,39 +2250,7 @@ export function UpdatesSettingsSection({
       .map((job) => job.pluginId),
   );
 
-  function startPluginUpdates(pluginIds: readonly string[]): void {
-    for (const pluginId of pluginIds) {
-      const item = inventory.plugins?.items.find(
-        (candidate) => candidate.plugin.id === pluginId,
-      );
-      const name = item === undefined ? pluginId : pluginDisplayName(item);
-      void startPluginUpdate(pluginId).then(
-        (job) => applyPluginUpdateJob({ queryClient, job }),
-        (error: unknown) => {
-          appToast.error("Plugin update failed", {
-            description: `${name} — ${pluginAdminErrorMessage(error)}`,
-          });
-        },
-      );
-    }
-  }
-
-  function startAppUpdate(): void {
-    const runningThreadCount = appUpdate?.runningThreadCount ?? 0;
-    if (runningThreadCount > 0) {
-      setConfirmingAppUpdateThreads(runningThreadCount);
-      return;
-    }
-    applyAppUpdate.mutate(
-      { confirmInterruptingThreads: false },
-      {
-        onError: (error) => {
-          const count = runningThreadCountFromError(error);
-          if (count !== null) setConfirmingAppUpdateThreads(count);
-        },
-      },
-    );
-  }
+  const startPluginUpdates = useStartPluginUpdates(inventory.plugins);
 
   const connectedHostIds = inventory.machines
     .filter((machine) => machine.host.status === "connected")
@@ -2300,7 +2277,7 @@ export function UpdatesSettingsSection({
       }
       await Promise.all(
         connectedHostIds.map((hostId) =>
-          invalidateHostProviderCliStatus({ queryClient, hostId }),
+          refreshHostProviderCliStatus({ queryClient, hostId }),
         ),
       );
     });
@@ -2371,6 +2348,54 @@ export function UpdatesSettingsSection({
         };
   const useServerUpdate =
     serverRunsSeparately || appUpdate?.desktopUpdateSupported === true;
+  const releaseNotesVersion = resolveReleaseNotesVersion({
+    isDesktop: !useServerUpdate && isDesktop,
+    desktopInfo: useServerUpdate ? null : desktopInfo,
+    appUpdate,
+    systemVersion: inventory.systemVersion,
+  });
+  const serverSourceUpdate = resolveSourceUpdateNotes(appUpdate);
+  const releaseNotesVersions: Record<ReleaseNotesRow, string | null> = {
+    server:
+      inventory.systemVersion?.installKind === "source" &&
+      serverSourceUpdate === null
+        ? null
+        : releaseNotesVersion,
+    desktop: resolveReleaseNotesVersion({
+      isDesktop: true,
+      desktopInfo,
+      appUpdate: undefined,
+      systemVersion: undefined,
+    }),
+  };
+  function releaseNotesToggle(row: ReleaseNotesRow): ReleaseNotesToggle | null {
+    const version = releaseNotesVersions[row];
+    if (version === null) {
+      return null;
+    }
+    const expanded = openReleaseNotes === row;
+    return {
+      version,
+      panelId: RELEASE_NOTES_PANEL_IDS[row],
+      expanded,
+      onToggle: () => {
+        setOpenReleaseNotes(expanded ? null : row);
+        if (!expanded) {
+          recordReleaseNotesOpened(version, "inline");
+        }
+      },
+    };
+  }
+  function releaseNotesPanel(row: ReleaseNotesRow): ReactNode {
+    const version = releaseNotesVersions[row];
+    return openReleaseNotes === row && version !== null ? (
+      <ReleaseNotesPanel
+        id={RELEASE_NOTES_PANEL_IDS[row]}
+        version={version}
+        sourceUpdate={row === "server" ? serverSourceUpdate : null}
+      />
+    ) : null;
+  }
   const serverAppRow = (
     <BbAppUpdateRows
       name="Server"
@@ -2378,15 +2403,18 @@ export function UpdatesSettingsSection({
       appUpdate={
         useServerUpdate || desktopInfo === null ? appUpdate : undefined
       }
-      applyPending={applyAppUpdate.isPending}
+      applyPending={appUpdateStart.pending}
+      cancelScheduledPending={cancelScheduledAppUpdate.isPending}
       desktopInfo={useServerUpdate ? null : desktopInfo}
       isDesktop={!useServerUpdate && isDesktop}
       isChecking={isChecking}
-      onApplyAppUpdate={startAppUpdate}
+      onApplyAppUpdate={appUpdateStart.start}
+      onCancelScheduledAppUpdate={() => cancelScheduledAppUpdate.mutate()}
       onRetryAppCheck={handleCheckForUpdates}
       onShowAppUpdateResult={openAppUpdateResultDetails}
       onRelaunchDesktop={useServerUpdate ? null : relaunchDesktop}
       onRetryDesktop={useServerUpdate ? null : retryDesktop}
+      releaseNotes={releaseNotesToggle("server")}
     />
   );
   const desktopClientRow = (
@@ -2399,6 +2427,7 @@ export function UpdatesSettingsSection({
       onRetryAppCheck={handleCheckForUpdates}
       onRelaunchDesktop={relaunchDesktop}
       onRetryDesktop={retryDesktop}
+      releaseNotes={releaseNotesToggle("desktop")}
     />
   );
 
@@ -2424,13 +2453,22 @@ export function UpdatesSettingsSection({
 
   return (
     <div className="space-y-6">
-      {showChangelogPreview ? <ChangelogPreviewCard /> : null}
-
       <BbUpdatesCard>
+        {serverRunsSeparately && desktopRowNeedsAttention(desktopInfo) ? (
+          <>
+            {desktopClientRow}
+            {releaseNotesPanel("desktop")}
+          </>
+        ) : null}
         {serverAppRow}
-        {serverRunsSeparately && desktopRowNeedsAttention(desktopInfo)
-          ? desktopClientRow
-          : null}
+        {releaseNotesPanel("server")}
+        {inventory.mobileApp === null ? null : (
+          <MobileAppUpdateRow
+            install={inventory.mobileApp}
+            androidRelease={mobileAppReleases.data?.android ?? null}
+            checkingAndroidRelease={mobileAppReleases.isLoading}
+          />
+        )}
       </BbUpdatesCard>
 
       <ProviderCliUpdatesSection
@@ -2448,7 +2486,7 @@ export function UpdatesSettingsSection({
         onRetryDaemonUpdate={retryDaemonUpdate}
         onRetryAllDaemonUpdates={retryAllStalledDaemonUpdates}
         onRecheckClis={(hostId) => {
-          void invalidateHostProviderCliStatus({ queryClient, hostId });
+          void refreshHostProviderCliStatus({ queryClient, hostId });
         }}
       />
       {inventory.plugins === null ? null : (
@@ -2459,26 +2497,26 @@ export function UpdatesSettingsSection({
           onStartUpdates={startPluginUpdates}
         />
       )}
-      <ConfirmDeleteDialog
-        open={confirmingAppUpdateThreads !== null}
-        onOpenChange={(open) => {
-          if (!open) setConfirmingAppUpdateThreads(null);
-        }}
-      >
-        <ConfirmDeleteDialogContent
-          title="Update bb now?"
-          description={runningThreadsWarning(confirmingAppUpdateThreads ?? 0)}
-          confirmLabel="Update and restart"
-          pending={applyAppUpdate.isPending}
-          onCancel={() => setConfirmingAppUpdateThreads(null)}
-          onConfirm={() => {
-            applyAppUpdate.mutate(
-              { confirmInterruptingThreads: true },
-              { onSettled: () => setConfirmingAppUpdateThreads(null) },
-            );
-          }}
-        />
-      </ConfirmDeleteDialog>
+      <UpdatePreferencesSection
+        autoAppUpdate={
+          appUpdate !== undefined &&
+          (appUpdate.support.kind === "supported" ||
+            appUpdate.desktopUpdateSupported === true)
+            ? {
+                label: serverRunsSeparately
+                  ? "Restart and update the server automatically"
+                  : "Restart and update bb automatically",
+                checked: setAutoAppUpdate.isPending
+                  ? (setAutoAppUpdate.variables ?? appUpdate.autoUpdate)
+                  : appUpdate.autoUpdate,
+                onCheckedChange: (enabled) => setAutoAppUpdate.mutate(enabled),
+              }
+            : null
+        }
+        showProviderCliUpdates={showProviderCliUpdates}
+        onShowProviderCliUpdatesChange={setShowProviderCliUpdates}
+      />
+      {appUpdateStart.confirmDialog}
     </div>
   );
 }

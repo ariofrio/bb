@@ -1,57 +1,60 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { AgentStep, type OnboardingAgent } from "./OnboardingViews";
-import type { AgentSetupState } from "./onboarding-model";
-
-function agent(id: string, state: AgentSetupState): OnboardingAgent {
-  return { id, name: id, provider: { id, logoUrl: null }, state };
-}
-
-function renderAgents(agents: OnboardingAgent[]) {
-  const handlers = {
-    onSignIn: vi.fn(),
-    onInstall: vi.fn(),
-    onViewInstallLog: vi.fn(),
-    onCancelSignIn: vi.fn(),
-    onRecheck: vi.fn(),
-  };
-  render(<AgentStep machineName="bee" agents={agents} {...handlers} />);
-  return handlers;
-}
 
 afterEach(cleanup);
 
-describe("AgentStep", () => {
-  it("offers the install log only on the agent whose install failed", () => {
-    const handlers = renderAgents([
-      agent("claude-code", { status: "install", canInstall: true }),
-      agent("codex", {
+function renderAgent(agent: OnboardingAgent) {
+  const noop = () => undefined;
+  render(
+    <AgentStep
+      machineName="Test Mac"
+      agents={[agent]}
+      loadFailed={null}
+      onRecheck={noop}
+      onSignIn={noop}
+      onInstall={noop}
+      onCancelSignIn={noop}
+      onRetryCheck={noop}
+    />,
+  );
+}
+
+describe("Agent step error details", () => {
+  it("shows the install output without terminal escape codes", () => {
+    renderAgent({
+      id: "codex",
+      name: "Codex",
+      provider: { id: "codex", logoUrl: null },
+      state: {
         status: "installFailed",
-        message: "Install failed",
+        message: "Couldn't install.",
         canInstall: true,
-      }),
-      agent("pi", { status: "installing" }),
-    ]);
-
-    fireEvent.click(screen.getByRole("button", { name: "View log" }));
-
-    expect(handlers.onViewInstallLog).toHaveBeenCalledExactlyOnceWith("codex");
-    expect(handlers.onInstall).not.toHaveBeenCalled();
+      },
+      installLog: "\u001b[31mnpm error\u001b[39m code ECONNREFUSED\r\n",
+    });
+    expect(screen.queryByText(/ECONNREFUSED/u)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Show details/u }));
+    expect(screen.getByText(/ECONNREFUSED/u).textContent).toBe(
+      "npm error code ECONNREFUSED",
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Hide details/u }));
+    expect(screen.queryByText(/ECONNREFUSED/u)).toBeNull();
   });
 
-  it("keeps the install log reachable when the machine offers no retry", () => {
-    const handlers = renderAgents([
-      agent("codex", {
-        status: "installFailed",
-        message: "Install failed",
-        canInstall: false,
-      }),
-    ]);
-
-    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "View log" }));
-
-    expect(handlers.onViewInstallLog).toHaveBeenCalledExactlyOnceWith("codex");
+  it("offers no details toggle when the log is only whitespace", () => {
+    renderAgent({
+      id: "codex",
+      name: "Codex",
+      provider: { id: "codex", logoUrl: null },
+      state: {
+        status: "checkFailed",
+        message: "Couldn't load agent",
+        detail: "\u001b[0m \n",
+        retrying: false,
+      },
+    });
+    expect(screen.queryByRole("button", { name: /details/u })).toBeNull();
   });
 });

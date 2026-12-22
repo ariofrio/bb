@@ -1,14 +1,16 @@
 import { z } from "zod";
 import {
+  environmentHolderSchema,
   environmentStatusSchema,
   FILE_LIST_QUERY_MAX_LENGTH,
   gitBranchNameSchema,
-  workspaceDiffTargetSchema,
+  jsonValueSchema,
 } from "@bb/domain";
 import { apiErrorSchema } from "../errors.js";
 import {
   environmentProviderInstanceKeySchema,
   pathListIncludeQueryValueSchema,
+  workspacePathSearchFoldersSchema,
 } from "./shared.js";
 import { workspaceResolutionFailureSchema } from "@bb/host-daemon-contract/workspace";
 
@@ -35,9 +37,39 @@ export type UpdateEnvironmentRequest = z.infer<
   typeof updateEnvironmentRequestSchema
 >;
 
+export const createEnvironmentRequestSchema = z
+  .object({
+    projectId: z.string().min(1),
+    hostId: z.string().min(1).optional(),
+    machine: z
+      .discriminatedUnion("type", [
+        z.object({ type: z.literal("existing"), hostId: z.string().min(1) }),
+        z.object({
+          type: z.literal("new"),
+          machineProviderId: z.string().min(1),
+          inputs: jsonValueSchema.nullable().optional(),
+        }),
+      ])
+      .optional(),
+    provider: z
+      .object({
+        id: z.string().min(1),
+        inputs: jsonValueSchema.optional(),
+      })
+      .strict()
+      .optional(),
+    name: environmentNameSchema.optional(),
+    heldBy: environmentHolderSchema,
+  })
+  .strict();
+export type CreateEnvironmentRequest = z.infer<
+  typeof createEnvironmentRequestSchema
+>;
+
 export const listEnvironmentsQuerySchema = z.object({
   projectId: z.string().min(1).optional(),
   environmentProviderId: z.string().min(1).optional(),
+  heldBy: environmentHolderSchema.optional(),
   hostId: z.string().min(1).optional(),
   instanceKey: environmentProviderInstanceKeySchema.optional(),
   path: z.string().min(1).optional(),
@@ -52,31 +84,29 @@ export const environmentPathsQuerySchema = z.object({
   limit: z.string().regex(/^\d+$/).optional(),
   includeFiles: pathListIncludeQueryValueSchema,
   includeDirectories: pathListIncludeQueryValueSchema,
+  folders: workspacePathSearchFoldersSchema.optional(),
 });
 export type EnvironmentPathsQuery = z.infer<typeof environmentPathsQuerySchema>;
 
-const mergeBaseBranchQuerySchema = z
-  .string("A merge base branch is required")
-  .pipe(gitBranchNameSchema);
+export const environmentRepoSchema = z
+  .object({
+    rootPath: z.string().min(1),
+    path: z.string().min(1),
+    label: z.string(),
+    source: z.enum(["main", "folder", "discovered"]),
+  })
+  .strict();
+export type EnvironmentRepo = z.infer<typeof environmentRepoSchema>;
 
-export const environmentDiffQuerySchema = z.discriminatedUnion("target", [
-  z.object({
-    target: z.literal("uncommitted"),
-  }),
-  z.object({
-    target: z.literal("branch_committed"),
-    mergeBaseBranch: mergeBaseBranchQuerySchema,
-  }),
-  z.object({
-    target: z.literal("all"),
-    mergeBaseBranch: mergeBaseBranchQuerySchema,
-  }),
-  z.object({
-    target: z.literal("commit"),
-    sha: z.string().regex(/^[0-9a-f]{4,40}$/iu),
-  }),
-]);
-export type EnvironmentDiffQuery = z.infer<typeof environmentDiffQuerySchema>;
+export const environmentReposResponseSchema = z
+  .object({
+    repos: z.array(environmentRepoSchema),
+    truncated: z.boolean(),
+  })
+  .strict();
+export type EnvironmentReposResponse = z.infer<
+  typeof environmentReposResponseSchema
+>;
 
 export const environmentArchiveThreadsResponseSchema = z.object({
   ok: z.literal(true),
@@ -124,50 +154,3 @@ export const environmentActionApiErrorSchema = apiErrorSchema.extend({
 export type EnvironmentActionApiError = z.infer<
   typeof environmentActionApiErrorSchema
 >;
-
-export const diffViewedFileSchema = z
-  .object({
-    path: z.string().min(1),
-    revision: z.string().min(1),
-  })
-  .strict();
-export type DiffViewedFile = z.infer<typeof diffViewedFileSchema>;
-
-export const environmentDiffViewedResponseSchema = z
-  .object({
-    files: z.array(diffViewedFileSchema),
-  })
-  .strict();
-export type EnvironmentDiffViewedResponse = z.infer<
-  typeof environmentDiffViewedResponseSchema
->;
-
-export const environmentDiffViewedQueryRequestSchema =
-  environmentDiffQuerySchema.and(
-    z.object({ paths: z.array(z.string().min(1).max(4096)).max(500) }),
-  );
-export type EnvironmentDiffViewedQueryRequest = z.infer<
-  typeof environmentDiffViewedQueryRequestSchema
->;
-
-export const environmentDiffViewedMarkRequestSchema = z
-  .object({
-    target: workspaceDiffTargetSchema,
-    path: z.string().min(1).max(4096),
-    revision: z.string().min(1).max(1024),
-  })
-  .strict();
-export type EnvironmentDiffViewedMarkRequest = z.infer<
-  typeof environmentDiffViewedMarkRequestSchema
->;
-
-export const environmentDiffViewedClearRequestSchema = z
-  .object({
-    target: workspaceDiffTargetSchema,
-    path: z.string().min(1).max(4096).optional(),
-  })
-  .strict();
-export type EnvironmentDiffViewedClearRequest = z.infer<
-  typeof environmentDiffViewedClearRequestSchema
->;
-

@@ -233,9 +233,11 @@ async function materializePackagedHostPackage(
       join(hostPackageRoot, "README.md"),
     );
   } catch (error) {
-    if (
-      !(error instanceof Error && "code" in error && error.code === "ENOENT")
-    ) {
+    if (!(
+      error instanceof Error &&
+      "code" in error &&
+      error.code === "ENOENT"
+    )) {
       throw error;
     }
   }
@@ -275,7 +277,7 @@ export function createBbAppArtifactService(
       const repoRoot = resolve(packageRoot, "../..");
       await commandRunner(
         "pnpm",
-        ["exec", "turbo", "run", "build:host", "--filter=bb-app"],
+        ["exec", "turbo", "run", "build:host", "--filter=bb-app", "--only"],
         repoRoot,
       );
       hostPackageRoot = join(packageRoot, "host-package");

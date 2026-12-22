@@ -5,8 +5,10 @@ import {
   environments,
   threads,
   noopNotifier,
+  updateEnvironmentMetadata,
   updateThread,
   upsertHost,
+  getOwnerUserId,
 } from "@bb/db";
 import { createMigratedConnection } from "@bb/db/testing";
 import { eq } from "drizzle-orm";
@@ -171,6 +173,7 @@ describe("WatchInterestCoordinator", () => {
           workspaceContext: {
             workspacePath: "/tmp/test-workspace",
           },
+          mergeBaseBranch: null,
         },
       ],
       threadStorageTargets: [],
@@ -248,21 +251,41 @@ describe("WatchInterestCoordinator", () => {
     });
   });
 
-  it("does not replace watch sets for ordinary workspace change events", () => {
-    const { environment, host, hub } = setup();
+  it("sends each workspace's merge base and re-sends it when the merge base changes", () => {
+    const { db, environment, host, hub } = setup();
     const daemonSocket = createMockHubSocket();
     const socket = createMockHubSocket();
     hub.registerDaemon("session-1", host.id, daemonSocket);
+    const mergeBaseBranches = () => {
+      const message = lastDaemonMessage(daemonSocket);
+      if (message.type !== "watch-set.replace") {
+        throw new Error("Expected watch-set.replace");
+      }
+      return message.workspaceTargets.map((target) => target.mergeBaseBranch);
+    };
 
     hub.subscribe(socket, {
       kind: "environment-detail",
       environmentId: environment.id,
     });
-    const snapshotCount = daemonSocket.messages.length;
+    expect(mergeBaseBranches()).toEqual([null]);
 
-    hub.notifyEnvironment(environment.id, ["work-status-changed"]);
+    db.update(environments)
+      .set({ defaultBranch: "main", baseBranch: "origin/feature/base" })
+      .where(eq(environments.id, environment.id))
+      .run();
+    hub.notifyEnvironment(environment.id, ["metadata-changed"]);
+    expect(mergeBaseBranches()).toEqual(["origin/feature/base"]);
 
-    expect(daemonSocket.messages).toHaveLength(snapshotCount);
+    updateEnvironmentMetadata(db, hub, environment.id, {
+      mergeBaseBranch: "origin/release",
+    });
+    expect(mergeBaseBranches()).toEqual(["origin/release"]);
+
+    updateEnvironmentMetadata(db, hub, environment.id, {
+      mergeBaseBranch: null,
+    });
+    expect(mergeBaseBranches()).toEqual(["origin/feature/base"]);
   });
 
   it("does not replace a watch set when a relevant invalidation resolves identically", () => {
@@ -285,6 +308,7 @@ describe("WatchInterestCoordinator", () => {
   it("resolves thread-detail subscriptions to the owning thread storage target", () => {
     const { db, environment, host, hub, project, watchInterests } = setup();
     const thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       environmentId: environment.id,
       providerId: "codex",
@@ -297,12 +321,7 @@ describe("WatchInterestCoordinator", () => {
     });
 
     expect(watchInterests.reconcileWatchSetForHost(host.id)).toMatchObject({
-      threadStorageTargets: [
-        {
-          environmentId: environment.id,
-          threadId: thread.id,
-        },
-      ],
+      threadStorageTargets: [{ threadId: thread.id }],
       workspaceTargets: [],
     });
   });
@@ -312,6 +331,7 @@ describe("WatchInterestCoordinator", () => {
     const daemonSocket = createMockHubSocket();
     const socket = createMockHubSocket();
     const thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       environmentId: null,
       providerId: "codex",
@@ -330,12 +350,7 @@ describe("WatchInterestCoordinator", () => {
 
     expect(lastDaemonMessage(daemonSocket)).toMatchObject({
       type: "watch-set.replace",
-      threadStorageTargets: [
-        {
-          environmentId: environment.id,
-          threadId: thread.id,
-        },
-      ],
+      threadStorageTargets: [{ threadId: thread.id }],
       workspaceTargets: [],
     });
   });
@@ -363,6 +378,7 @@ describe("WatchInterestCoordinator", () => {
       });
     const watched = Array.from({ length: 12 }, (_, index) =>
       createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         environmentId: index % 2 === 0 ? environment.id : otherEnvironment.id,
         providerId: "test-provider",
@@ -396,7 +412,6 @@ describe("WatchInterestCoordinator", () => {
       ],
       threadStorageTargets: watched.map((thread) => ({
         threadId: thread.id,
-        environmentId: thread.environmentId,
       })),
     });
     const generation = watchInterests.reconcileWatchSetForHost(
@@ -434,10 +449,7 @@ describe("WatchInterestCoordinator", () => {
         workspaceTargets: [{ environmentId: environment.id }],
         threadStorageTargets: watched
           .filter((_, index) => index > 2 && index % 2 === 0)
-          .map((thread) => ({
-            threadId: thread.id,
-            environmentId: thread.environmentId,
-          })),
+          .map((thread) => ({ threadId: thread.id })),
       },
     );
     hub.unregisterClient(socket);

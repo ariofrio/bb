@@ -5,6 +5,9 @@ import { flattenPromptInputGroups } from "@bb/domain";
 import { killProcessesWithCwdUnder } from "@bb/process-utils";
 import {
   COMPETING_TURN_ERROR_CODE,
+  STALE_TURN_ERROR_CODE,
+  STEER_UNCONFIRMED_ERROR_CODE,
+  TURN_START_UNCONFIRMED_ERROR_CODE,
   type HostDaemonCommandResult,
 } from "@bb/host-daemon-contract";
 import type { RuntimeEntry } from "../runtime-manager.js";
@@ -91,6 +94,14 @@ async function cleanupAfterPostStagingFailure(
   } catch {}
 }
 
+function isUnconfirmedSubmitError(error: unknown): boolean {
+  return (
+    error instanceof CommandDispatchError &&
+    (error.code === STEER_UNCONFIRMED_ERROR_CODE ||
+      error.code === TURN_START_UNCONFIRMED_ERROR_CODE)
+  );
+}
+
 async function requireSupportedProviderCliForThreadStart({
   command,
   options,
@@ -109,6 +120,7 @@ async function requireSupportedProviderCliForThreadStart({
       providerId: command.providerId,
       bridgeLaunch: command.bridgeLaunch,
       requirement,
+      contributedEnv: command.contributedEnv,
     }),
     async () => {
       const bridgeLaunch = await resolveRuntimeBridgeLaunch(
@@ -120,6 +132,7 @@ async function requireSupportedProviderCliForThreadStart({
         bridgeLaunch,
         checkUpdates: false,
         ...(requirement !== undefined ? { requirement } : {}),
+        contributedEnv: command.contributedEnv,
       });
     },
   );
@@ -201,18 +214,27 @@ async function resumeThreadRuntimeIfMissing(
     command.resumeContext.bridgeLaunch ?? command.bridgeLaunch,
     options,
   );
+  const workspaceRoots =
+    await options.runtimeManager.resolveThreadWorkspaceRoots({
+      additionalWorkspaceFolders: resumeContext.additionalWorkspaceFolders,
+      entry,
+      threadId: command.threadId,
+    });
   await entry.runtime.resumeThread({
+    ...workspaceRoots,
     bridgeLaunch,
     skillRoots: entry.skillRoots,
     environmentId: command.environmentId,
     threadId: command.threadId,
     projectId: resumeContext.projectId,
     providerThreadId: resumeContext.providerThreadId,
+    providerThreadPrompted: resumeContext.providerThreadPrompted,
     providerId: resumeContext.providerId,
     contributedEnv: resumeContext.contributedEnv,
     options: command.options,
     instructions: resumeContext.instructions,
     dynamicTools: resumeContext.dynamicTools,
+    mcpServers: resumeContext.mcpServers,
     instructionMode: resumeContext.instructionMode,
   });
 }
@@ -241,7 +263,14 @@ export async function startThread(
       command,
       options,
     );
+    const workspaceRoots =
+      await options.runtimeManager.resolveThreadWorkspaceRoots({
+        additionalWorkspaceFolders: command.additionalWorkspaceFolders,
+        entry,
+        threadId: command.threadId,
+      });
     const result = await entry.runtime.startThread({
+      ...workspaceRoots,
       bridgeLaunch,
       skillRoots: entry.skillRoots,
       environmentId: command.environmentId,
@@ -254,6 +283,7 @@ export async function startThread(
       options: command.options,
       instructions: command.instructions,
       dynamicTools: command.dynamicTools,
+      mcpServers: command.mcpServers,
       instructionMode: command.instructionMode,
       ...(command.fork ? { fork: command.fork } : {}),
     });
@@ -273,7 +303,14 @@ export async function prepareThreadRewind(
     command,
     options,
   );
+  const workspaceRoots =
+    await options.runtimeManager.resolveThreadWorkspaceRoots({
+      additionalWorkspaceFolders: command.additionalWorkspaceFolders,
+      entry,
+      threadId: command.threadId,
+    });
   return entry.runtime.prepareThreadRewind({
+    ...workspaceRoots,
     bridgeLaunch,
     skillRoots: entry.skillRoots,
     environmentId: command.environmentId,
@@ -287,6 +324,7 @@ export async function prepareThreadRewind(
     options: command.options,
     instructions: command.instructions,
     dynamicTools: command.dynamicTools,
+    mcpServers: command.mcpServers,
     instructionMode: command.instructionMode,
   });
 }
@@ -338,8 +376,13 @@ export async function ensureThreadRuntime(
 async function runSubmittedTurn(
   command: TurnSubmitCommand,
   entry: RuntimeEntry,
+  workspaceRoots: {
+    additionalWorkspaceWriteRoots: readonly string[];
+    additionalDirectories: readonly string[];
+  },
 ): Promise<void> {
-  await entry.runtime.runTurn({
+  const result = await entry.runtime.runTurn({
+    ...workspaceRoots,
     threadId: command.threadId,
     input: command.input,
     clientRequestId: command.requestId,
@@ -347,22 +390,35 @@ async function runSubmittedTurn(
     contributedEnv: command.resumeContext.contributedEnv,
     instructions: command.resumeContext.instructions,
   });
+  if (result.status === "unconfirmed") {
+    throw new CommandDispatchError(
+      TURN_START_UNCONFIRMED_ERROR_CODE,
+      `The agent did not confirm the turn start for thread ${command.threadId} before the request timed out`,
+    );
+  }
 }
 
 async function steerSubmittedTurn(
   command: TurnSubmitCommand,
   entry: RuntimeEntry,
   expectedTurnId: string,
+  interrupt: boolean,
+  workspaceRoots: {
+    additionalWorkspaceWriteRoots: readonly string[];
+    additionalDirectories: readonly string[];
+  },
 ): Promise<void> {
   let targetTurnId = expectedTurnId;
   let activeTurnId: string | null = null;
   for (let attempt = 0; attempt < TURN_SUBMIT_STEER_ATTEMPTS; attempt += 1) {
     const result = await entry.runtime.steerTurn({
+      ...workspaceRoots,
       threadId: command.threadId,
       expectedTurnId: targetTurnId,
       input: command.input,
       clientRequestId: command.requestId,
       options: command.options,
+      interrupt,
       contributedEnv: command.resumeContext.contributedEnv,
       instructions: command.resumeContext.instructions,
     });
@@ -370,13 +426,19 @@ async function steerSubmittedTurn(
     if (result.status === "steered") {
       return;
     }
+    if (result.status === "unconfirmed") {
+      throw new CommandDispatchError(
+        STEER_UNCONFIRMED_ERROR_CODE,
+        `The agent did not confirm the steer for turn ${targetTurnId} before the request timed out`,
+      );
+    }
     activeTurnId = result.activeTurnId;
     if (attempt === TURN_SUBMIT_STEER_ATTEMPTS - 1) {
       break;
     }
     const liveTurnId = await resolveLiveSubmittedTurnTarget(command, entry);
     if (liveTurnId === null) {
-      return runSubmittedTurn(command, entry);
+      return runSubmittedTurn(command, entry, workspaceRoots);
     }
     if (liveTurnId === targetTurnId) {
       break;
@@ -385,7 +447,7 @@ async function steerSubmittedTurn(
   }
 
   throw new CommandDispatchError(
-    "stale_turn",
+    STALE_TURN_ERROR_CODE,
     `Expected active turn ${targetTurnId} for thread ${command.threadId}, but active turn is ${activeTurnId ?? "none"}`,
   );
 }
@@ -445,12 +507,26 @@ async function resolveSubmittedTurnTarget(
 async function deliverSubmittedTurn(
   command: TurnSubmitCommand,
   entry: RuntimeEntry,
+  options: CommandDispatchOptions,
 ): Promise<void> {
+  const workspaceRoots =
+    await options.runtimeManager.resolveThreadWorkspaceRoots({
+      additionalWorkspaceFolders:
+        command.resumeContext.additionalWorkspaceFolders,
+      entry,
+      threadId: command.threadId,
+    });
   const resolvedTurnId = await resolveSubmittedTurnTarget(command, entry);
   if (command.target.mode === "start" || resolvedTurnId === null) {
-    return runSubmittedTurn(command, entry);
+    return runSubmittedTurn(command, entry, workspaceRoots);
   }
-  return steerSubmittedTurn(command, entry, resolvedTurnId);
+  return steerSubmittedTurn(
+    command,
+    entry,
+    resolvedTurnId,
+    command.target.interrupt,
+    workspaceRoots,
+  );
 }
 
 export async function submitTurn(
@@ -475,9 +551,11 @@ export async function submitTurn(
       entry,
       options,
     });
-    await deliverSubmittedTurn(stagedCommand, entry);
+    await deliverSubmittedTurn(stagedCommand, entry, options);
   } catch (error) {
-    await cleanupAfterPostStagingFailure(staged.cleanup);
+    if (!isUnconfirmedSubmitError(error)) {
+      await cleanupAfterPostStagingFailure(staged.cleanup);
+    }
     throw error;
   }
   markTurnSubmitTraceSpan("bridge.turnStarted");

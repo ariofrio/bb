@@ -2,9 +2,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  deleteInstalledPlugin,
   getPluginMarketplace,
   listPluginMarketplaceIcons,
-  markInstalledPluginRemoved,
   upsertPluginMarketplace,
   upsertInstalledPlugin,
   type DbConnection,
@@ -14,6 +14,7 @@ import { createMigratedConnection } from "@bb/db/testing";
 import {
   CURATED_PLUGIN_MARKETPLACE_NAME,
   ROOT_PLUGIN_SOURCE_SELECTION,
+  type PluginCatalogResolvedSource,
 } from "@bb/server-contract";
 import { PLUGIN_CATALOG_CATEGORIES } from "@bb/domain";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -24,6 +25,7 @@ import {
 } from "../../../src/services/server-move/freeze-state.js";
 import { refreshCuratedMarketplace } from "../../helpers/plugin-catalog.js";
 import type { MarketplaceFetch } from "../../../src/services/plugin-catalog/marketplace-http.js";
+import type { PluginService } from "../../../src/services/plugins/plugin-service.js";
 import {
   CURATED_MARKETPLACE_V1_URL,
   CURATED_MARKETPLACE_V2_URL,
@@ -45,9 +47,10 @@ const V2_MANIFEST_URL = CURATED_MARKETPLACE_V2_URL;
 const CUSTOM_V1_MANIFEST_URL =
   "https://marketplace.test/marketplace/v1/marketplace.json";
 const SEED_ENTRY_COUNT = BUNDLED_CURATED_MARKETPLACE.plugins.length;
-const OFFICIAL_ORDER =
-  loadBundledMarketplace(listBundledPluginRegistrations()).catalog
-    .collections?.[0]?.pluginIds ?? [];
+const BUNDLED_CATALOG = loadBundledMarketplace(
+  listBundledPluginRegistrations(),
+).catalog;
+const OFFICIAL_ORDER = BUNDLED_CATALOG.collections?.[0]?.pluginIds ?? [];
 
 const VALID_SVG = Buffer.from(
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M0 0h16v16H0z"/></svg>',
@@ -120,6 +123,7 @@ describe("plugin catalog service", () => {
     fetch?: MarketplaceFetch;
     marketplaceUrl?: string;
     warn?: (message: string) => void;
+    resolveNpm?: PluginService["resolveCatalogNpmSource"];
   }) {
     return createPluginCatalogService({
       db,
@@ -135,10 +139,12 @@ describe("plugin catalog service", () => {
           installedCatalogEntries.push(args);
           throw new Error("catalog installation stopped by test");
         },
-        resolveCatalogNpmSource: async () => ({
-          outcome: "unavailable" as const,
-          detail: "no registry in this test",
-        }),
+        resolveCatalogNpmSource:
+          options?.resolveNpm ??
+          (async () => ({
+            outcome: "unavailable" as const,
+            detail: "no registry in this test",
+          })),
       },
       ...(options?.bundledPlugins === undefined
         ? {}
@@ -172,7 +178,6 @@ describe("plugin catalog service", () => {
       rootDir: `/bundled/${args.name}`,
       version: "0.0.1",
       enabled: true,
-      enabledFollowsDefault: false,
     });
   }
 
@@ -198,14 +203,9 @@ describe("plugin catalog service", () => {
       icon: "FileText",
       iconUrl: null,
       category: "File Viewers & Editors",
-      screenshots: [
-        "https://getbb.app/marketplace/v2/screenshots/docs/docs-21ddb6757-inline-review-desktop.png",
-        "https://getbb.app/marketplace/v2/screenshots/docs/docs-f4957b72f-inline-editing-desktop.png",
-        "https://getbb.app/marketplace/v2/screenshots/docs/docs-f4957b72f-ask-mobile.png",
-        "https://getbb.app/marketplace/v2/screenshots/docs/docs-63b536e70-workspace-desktop.png",
-        "https://getbb.app/marketplace/v2/screenshots/docs/docs-21ddb6757-html-desktop.png",
-        "https://getbb.app/marketplace/v2/screenshots/docs/docs-21ddb6757-vault-desktop.png",
-      ],
+      screenshots: BUNDLED_CATALOG.plugins.find(
+        (entry) => entry.id === "simple-notes",
+      )?.screenshots,
       collections: [
         { id: "bb-official", rank: OFFICIAL_ORDER.indexOf("simple-notes") },
       ],
@@ -248,23 +248,6 @@ describe("plugin catalog service", () => {
     }
   });
 
-  it("groups a catalog entry by its curated tag", async () => {
-    const catalog = service();
-    const [hoverCards] = await catalog.search("thread-hover-cards");
-    expect(hoverCards).toMatchObject({
-      entryId: "thread-hover-cards",
-      pluginId: "thread-hover-cards",
-      category: "Interface",
-      icon: "ZoomIn",
-      iconUrl: null,
-      source:
-        "git:https://github.com/brsbl/bb-plugins.git@30f91fd977ba1ce60532af27a68534464fb62516",
-      installed: false,
-      compatible: true,
-      incompatibleReason: null,
-    });
-  });
-
   it("matches queries against entry id, plugin id, manifest text, and tags", async () => {
     const catalog = service();
     expect(
@@ -279,21 +262,49 @@ describe("plugin catalog service", () => {
     expect(await catalog.search("no-such-plugin")).toEqual([]);
   });
 
+  it("requires every search term across fields regardless of order or whitespace", async () => {
+    const catalog = service({
+      fetch: async () =>
+        Response.json(
+          manifest([
+            remoteEntry({
+              id: "console-fixture",
+              displayName: "Console Fixture",
+              description: "Arrange your command sessions side by side.",
+              tags: ["tiling"],
+              icon: "Zap",
+            }),
+          ]),
+        ),
+    });
+    await refreshCuratedMarketplace(catalog, 1_000);
+
+    const entryIds = async (query: string) =>
+      (await catalog.search(query)).map((entry) => entry.entryId);
+    expect(await entryIds("console")).toContain("console-fixture");
+    expect(await entryIds("tiling")).toContain("console-fixture");
+    expect(await entryIds("tiling not-in-this-catalog")).not.toContain(
+      "console-fixture",
+    );
+
+    expect({
+      forward: await entryIds("tiling console"),
+      reversed: await entryIds("console tiling"),
+      mixedWhitespace: await entryIds("  CONSOLE\t  tiling  "),
+    }).toMatchObject({
+      forward: expect.arrayContaining(["console-fixture"]),
+      reversed: expect.arrayContaining(["console-fixture"]),
+      mixedWhitespace: expect.arrayContaining(["console-fixture"]),
+    });
+  });
+
   it("reflects install and remove in the installed flag", async () => {
     const catalog = service();
     registerInstalledOfficial({ pluginId: "simple-notes", name: "docs" });
     expect((await catalog.search("docs"))[0]?.installed).toBe(true);
 
-    markInstalledPluginRemoved(db, "simple-notes");
+    deleteInstalledPlugin(db, "simple-notes");
     expect((await catalog.search("docs"))[0]?.installed).toBe(false);
-  });
-
-  it("delegates install to the plugin service by bundled name", async () => {
-    const catalog = service();
-    await expect(catalog.install({ entryId: "docs" })).rejects.toThrow(
-      "installation stopped by test",
-    );
-    expect(installedNames).toEqual(["docs"]);
   });
 
   it("drops entries whose bundled manifest is unreadable", async () => {
@@ -936,6 +947,54 @@ describe("plugin catalog service", () => {
       expect(await catalog.icon("bb-community", "widgets")).toBeUndefined();
     });
 
+    it("reuses a cached icon without a request until its URL changes", async () => {
+      const ALTERNATE_SVG = Buffer.from(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M0 0h8v8H0z"/></svg>',
+      );
+      let iconUrl = "./icons/widgets-1111.svg";
+      let description = "Widgets for threads.";
+      const iconRequests: string[] = [];
+      const catalog = service({
+        fetch: async (url) => {
+          if (url === MANIFEST_URL) {
+            return Response.json(
+              manifest([remoteEntry({ description, icon: { url: iconUrl } })]),
+            );
+          }
+          if (url.includes("/icons/")) iconRequests.push(url);
+          return new Response(
+            url.endsWith("widgets-2222.svg") ? ALTERNATE_SVG : VALID_SVG,
+            { status: 200 },
+          );
+        },
+      });
+      await refreshCuratedMarketplace(catalog, 1_000);
+      const first = await catalog.icon("bb-community", "widgets");
+      expect(iconRequests).toEqual([
+        "https://marketplace.test/icons/widgets-1111.svg",
+      ]);
+
+      description = "Widgets for every thread.";
+      await refreshCuratedMarketplace(catalog, 2_000);
+      expect(iconRequests).toHaveLength(1);
+      expect((await catalog.search("widgets"))[0]?.description).toBe(
+        "Widgets for every thread.",
+      );
+      expect((await catalog.icon("bb-community", "widgets"))?.hash).toBe(
+        first?.hash,
+      );
+
+      iconUrl = "./icons/widgets-2222.svg";
+      await refreshCuratedMarketplace(catalog, 3_000);
+      expect(iconRequests).toEqual([
+        "https://marketplace.test/icons/widgets-1111.svg",
+        "https://marketplace.test/icons/widgets-2222.svg",
+      ]);
+      const replaced = await catalog.icon("bb-community", "widgets");
+      expect(replaced?.hash).not.toBe(first?.hash);
+      expect(Buffer.from(replaced?.bytes ?? [])).toEqual(ALTERNATE_SVG);
+    });
+
     it("keeps the prior snapshot when an icon-table commit fails", async () => {
       db.$client.exec(`
         CREATE TRIGGER reject_marketplace_icon
@@ -1120,29 +1179,81 @@ describe("plugin catalog service", () => {
   });
 
   describe("catalog installs", () => {
-    async function refreshedCatalog(entry: Record<string, unknown>) {
+    const PINNED_COMMIT = "c".repeat(40);
+
+    function pinnedEntry(overrides: Record<string, unknown> = {}) {
+      return remoteEntry({
+        source: {
+          git: {
+            url: "https://github.com/acme/plugins.git",
+            subdir: "plugins/widgets",
+            ref: PINNED_COMMIT,
+          },
+        },
+        ...overrides,
+      });
+    }
+
+    async function refreshedCatalog(
+      entry: Record<string, unknown>,
+      resolveNpm?: PluginService["resolveCatalogNpmSource"],
+    ) {
       const catalog = service({
         fetch: async (url) =>
           url === MANIFEST_URL
             ? Response.json(manifest([entry]))
             : new Response(VALID_SVG, { status: 200 }),
+        ...(resolveNpm === undefined ? {} : { resolveNpm }),
       });
       await refreshCuratedMarketplace(catalog, 1_000);
       return catalog;
     }
 
-    it("routes a subdirectory entry through the install pipeline", async () => {
-      const catalog = await refreshedCatalog(remoteEntry());
+    async function confirmedSource(
+      catalog: ReturnType<typeof service>,
+    ): Promise<PluginCatalogResolvedSource> {
+      const plan = await catalog.installPlan({ entryId: "widgets" });
+      if (plan.kind !== "marketplace") throw new Error("expected a listing");
+      return plan.resolvedSource;
+    }
+
+    it("shows a bb-community entry's resolved source and requires its confirmation", async () => {
+      const catalog = await refreshedCatalog(pinnedEntry());
+      expect(await catalog.installPlan({ entryId: "widgets" })).toMatchObject({
+        kind: "marketplace",
+        marketplace: "bb-community",
+        official: true,
+        author: { name: "Acme" },
+        resolvedSource: {
+          kind: "git",
+          url: "https://github.com/acme/plugins.git",
+          subdir: "plugins/widgets",
+          ref: PINNED_COMMIT,
+          resolvedCommit: PINNED_COMMIT,
+        },
+      });
       await expect(catalog.install({ entryId: "widgets" })).rejects.toThrow(
-        "catalog installation stopped by test",
+        "install refused: confirm the marketplace source first",
       );
+      expect(installedCatalogEntries).toEqual([]);
+    });
+
+    it("routes a subdirectory entry through the install pipeline", async () => {
+      const catalog = await refreshedCatalog(pinnedEntry());
+      await expect(
+        catalog.install({
+          entryId: "widgets",
+          confirmedSource: await confirmedSource(catalog),
+        }),
+      ).rejects.toThrow("catalog installation stopped by test");
       expect(installedCatalogEntries).toEqual([
         {
           marketplace: "bb-community",
           entryId: "widgets",
           pluginId: "widgets",
-          source: "git:https://github.com/acme/plugins.git@v1.0.0",
+          source: `git:https://github.com/acme/plugins.git@${PINNED_COMMIT}`,
           selection: { kind: "subdirectory", path: "plugins/widgets" },
+          expectedGitCommit: PINNED_COMMIT,
         },
       ]);
       expect(installedNames).toEqual([]);
@@ -1160,10 +1271,18 @@ describe("plugin catalog service", () => {
             },
           },
         }),
+        async () => ({
+          outcome: "resolved" as const,
+          version: "2.0.0-beta.1",
+          integrity: "sha512-beta",
+        }),
       );
-      await expect(catalog.install({ entryId: "widgets" })).rejects.toThrow(
-        "catalog installation stopped by test",
-      );
+      await expect(
+        catalog.install({
+          entryId: "widgets",
+          confirmedSource: await confirmedSource(catalog),
+        }),
+      ).rejects.toThrow("catalog installation stopped by test");
       expect(installedCatalogEntries).toEqual([
         {
           marketplace: "bb-community",
@@ -1172,25 +1291,10 @@ describe("plugin catalog service", () => {
           source: "npm:bb-plugin-widgets@beta",
           selection: ROOT_PLUGIN_SOURCE_SELECTION,
           npmRegistry: "https://npm.acme.test",
+          expectedNpmVersion: "2.0.0-beta.1",
+          expectedNpmIntegrity: "sha512-beta",
         },
       ]);
-    });
-
-    it("offers a marketplace entry without judging compatibility", async () => {
-      const catalog = await refreshedCatalog(remoteEntry({ icon: "Zap" }));
-      const [entry] = await catalog.search("widgets");
-      expect(entry).toMatchObject({
-        compatible: true,
-        incompatibleReason: null,
-      });
-      const plan = await catalog.installPlan({ entryId: "widgets" });
-      expect(plan).toMatchObject({
-        compatible: true,
-        incompatibleReason: null,
-      });
-      await expect(catalog.install({ entryId: "widgets" })).rejects.toThrow(
-        "catalog installation stopped by test",
-      );
     });
 
     it("reads the installed flag from catalog provenance", async () => {
@@ -1228,7 +1332,6 @@ describe("plugin catalog service", () => {
         rootDir: "/managed/thread-hover-cards",
         version: "0.1.0",
         enabled: true,
-        enabledFollowsDefault: false,
       });
       expect((await catalog.search("thread-hover-cards"))[0]?.installed).toBe(
         true,
@@ -1295,7 +1398,6 @@ describe("plugin catalog service", () => {
           rootDir: "/Users/me/git/thread-hover-cards",
           version: "0.1.0",
           enabled: true,
-          enabledFollowsDefault: false,
         });
         expect((await catalog.search("thread-hover-cards"))[0]).toMatchObject({
           installed,
@@ -1458,33 +1560,6 @@ describe("plugin catalog service", () => {
       expect(results.some((entry) => entry.entryId === "widgets")).toBe(true);
       expect(getPluginMarketplace(db, "bb-community")?.lastError).toMatch(
         new RegExp(`matches a bundled plugin: ${occupied.pluginId}`, "u"),
-      );
-    });
-
-    it("names the pinned npm registry in the entry source display", async () => {
-      const catalog = service({
-        fetch: async (url) =>
-          url === MANIFEST_URL
-            ? Response.json(
-                manifest([
-                  remoteEntry({
-                    icon: "ZoomIn",
-                    source: {
-                      npm: {
-                        package: "bb-plugin-widgets",
-                        range: "^1.0.0",
-                        registry: "https://npm.acme.test",
-                      },
-                    },
-                  }),
-                ]),
-              )
-            : new Response(null, { status: 404 }),
-      });
-
-      await refreshCuratedMarketplace(catalog, 1_000);
-      expect((await catalog.search("widgets"))[0]?.source).toBe(
-        "npm:bb-plugin-widgets@^1.0.0 (registry https://npm.acme.test)",
       );
     });
   });

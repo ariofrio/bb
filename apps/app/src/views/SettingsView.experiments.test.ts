@@ -7,11 +7,7 @@ describe("visibleExperimentKeys", () => {
       "performanceDiagnostics",
     );
     expect(visibleExperimentKeys(false)).toEqual(
-      expect.arrayContaining(["changelogPreview", "serverMove", "timelinePush"]),
+      expect.arrayContaining(["serverMove", "pluginUpdates"]),
     );
-  });
-
-  it("shows performance diagnostics when the server was launched with permission", () => {
-    expect(visibleExperimentKeys(true)).toContain("performanceDiagnostics");
   });
 });

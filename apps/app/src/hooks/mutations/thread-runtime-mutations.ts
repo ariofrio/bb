@@ -27,7 +27,6 @@ import {
   applyQueuedMessageSendResult,
   applyQueuedMessageUpdateResult,
   applySendThreadMessageSuccess,
-  applyThreadGoalClearResult,
   applyThreadPlanCancellationResult,
   beginCreateThreadTransaction,
   beginRemoveQueuedMessageTransaction,
@@ -53,6 +52,7 @@ import {
 import {
   invalidateThreadBannerQueries,
   invalidateThreadHistoryRewriteQueries,
+  invalidateThreadQueuedMessageSendQueries,
 } from "../cache-owners/mutation-cache-effects";
 
 interface UpdateThreadQueuedMessageMutationRequest extends UpdateQueuedMessageRequest {
@@ -200,6 +200,18 @@ export function useSendThreadMessage() {
   return useMutation(sendThreadMessageMutationOptions(queryClient));
 }
 
+export function useRetryThreadTurn() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    meta: { errorMessage: "Failed to retry the turn." },
+    mutationFn: (args: { threadId: string; turnRequestId: string }) =>
+      sdk.threads.retry(args),
+    onSuccess: (_result, { threadId }) => {
+      invalidateThreadQueuedMessageSendQueries({ queryClient, threadId });
+    },
+  });
+}
+
 export function editThreadMessageMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
     meta: {
@@ -236,17 +248,10 @@ export function useUpdateThreadQueuedMessage() {
       showErrorToast: false,
     },
     mutationFn: ({
-      expectedUpdatedAt,
       id,
-      input,
-      queuedMessageId,
+      ...request
     }: UpdateThreadQueuedMessageMutationRequest): Promise<ThreadQueuedMessage> =>
-      sdk.threads.queuedMessages.update({
-        expectedUpdatedAt,
-        input,
-        queuedMessageId,
-        threadId: id,
-      }),
+      sdk.threads.queuedMessages.update({ ...request, threadId: id }),
     onMutate: async (variables): Promise<UpdateQueuedMessageTransaction> =>
       beginUpdateQueuedMessageTransaction({
         queryClient,
@@ -475,9 +480,18 @@ export function useStopThread() {
   });
 }
 
+export function useStopThreadBackgroundTask() {
+  return useMutation({
+    meta: { errorMessage: "Failed to stop background task." },
+    mutationFn: async (args: { threadId: string; itemId: string }) => {
+      await sdk.threads.experimental_backgroundTasks.stop(args);
+    },
+  });
+}
+
 export function cancelThreadPlanMutationOptions(queryClient: QueryClient) {
   return mutationOptions({
-    meta: { errorMessage: "Failed to exit Plan mode." },
+    meta: { showErrorToast: false },
     mutationFn: async (threadId: string) => {
       await sdk.threads.cancelPlan({ threadId });
     },
@@ -491,22 +505,4 @@ export function cancelThreadPlanMutationOptions(queryClient: QueryClient) {
 export function useCancelThreadPlan() {
   const queryClient = useQueryClient();
   return useMutation(cancelThreadPlanMutationOptions(queryClient));
-}
-
-export function clearThreadGoalMutationOptions(queryClient: QueryClient) {
-  return mutationOptions({
-    meta: { errorMessage: "Failed to clear Goal." },
-    mutationFn: async (threadId: string) => {
-      await sdk.threads.clearGoal({ threadId });
-    },
-    onSuccess: (_data, threadId) => {
-      applyThreadGoalClearResult({ queryClient, threadId });
-      invalidateThreadBannerQueries({ queryClient, threadId });
-    },
-  });
-}
-
-export function useClearThreadGoal() {
-  const queryClient = useQueryClient();
-  return useMutation(clearThreadGoalMutationOptions(queryClient));
 }

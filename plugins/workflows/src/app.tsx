@@ -8,6 +8,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
+import { ActivityRowIcon, ActivityRowText } from "@/components/ui/activity-row";
 import {
   activityIconClass,
   activityMetaClass,
@@ -17,6 +18,7 @@ import {
 } from "@/components/ui/activity-row-styles";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { observeSharedResize } from "@/lib/shared-resize-observer";
 import { cn } from "@/lib/utils";
 import {
   PROMPT_STACK_DISCLOSURE_TRIGGER_CLASS,
@@ -204,6 +206,16 @@ function RunDuration({
   return <>{formatDuration(startedAt, finishedAt ?? now)}</>;
 }
 
+function readScrollOverflow(element: HTMLElement): {
+  above: boolean;
+  below: boolean;
+} {
+  return {
+    above: element.scrollTop > 1,
+    below: element.scrollTop + element.clientHeight < element.scrollHeight - 1,
+  };
+}
+
 function WorkflowDetailScroll({
   currentPhaseIndex,
   progress,
@@ -216,30 +228,31 @@ function WorkflowDetailScroll({
   const contentKey = progress.agents
     .map((agent) => `${agent.index}:${agent.state}:${agent.lastProgressAt}`)
     .join("|");
+  const applyOverflow = useCallback(
+    (nextOverflow: { above: boolean; below: boolean }) =>
+      setOverflow((currentOverflow) =>
+        currentOverflow.above === nextOverflow.above &&
+        currentOverflow.below === nextOverflow.below
+          ? currentOverflow
+          : nextOverflow,
+      ),
+    [],
+  );
   const updateOverflow = useCallback(() => {
     const element = scrollRef.current;
     if (element === null) return;
-    const nextOverflow = {
-      above: element.scrollTop > 1,
-      below:
-        element.scrollTop + element.clientHeight < element.scrollHeight - 1,
-    };
-    setOverflow((currentOverflow) =>
-      currentOverflow.above === nextOverflow.above &&
-      currentOverflow.below === nextOverflow.below
-        ? currentOverflow
-        : nextOverflow,
-    );
-  }, []);
+    applyOverflow(readScrollOverflow(element));
+  }, [applyOverflow]);
 
   useEffect(() => {
     updateOverflow();
     const element = scrollRef.current;
     if (element === null || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(updateOverflow);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [contentKey, updateOverflow]);
+    return observeSharedResize(element, {
+      read: () => readScrollOverflow(element),
+      write: applyOverflow,
+    });
+  }, [contentKey, updateOverflow, applyOverflow]);
 
   return (
     <div className="relative isolate min-w-0" data-detail-scroll="base">
@@ -440,10 +453,10 @@ function WorkflowComposerSummary({ run }: { run: WorkflowRunView }) {
   const agentCount = shared.progress.agents.length;
   return (
     <>
-      <Icon
+      <ActivityRowIcon
+        state="active"
         name="Workflow"
-        className={activityIconClass("active", "size-3.5 shrink-0")}
-        aria-hidden
+        className="size-3.5 shrink-0"
       />
       <span className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
         <span
@@ -709,21 +722,19 @@ function WorkflowPreviewLoaded({
           "flex min-h-8 w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-none px-3 py-1.5 text-xs text-foreground transition-colors hover:bg-background/80",
         )}
       >
-        <Icon
+        <ActivityRowIcon
+          state={activityState}
           name="Workflow"
-          className={activityIconClass(activityState, "size-3.5 shrink-0")}
-          aria-hidden
+          className="size-3.5 shrink-0"
         />
         <span className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
-          <span
-            className={activityTextClass(
-              activityState,
-              "min-w-0 truncate no-underline",
-            )}
+          <ActivityRowText
+            state={activityState}
+            className="min-w-0 truncate no-underline"
             title={run.name}
           >
             {run.name}
-          </span>
+          </ActivityRowText>
           {shared.progress.agents.length > 0 ? (
             <span
               className={activityMetaClass(
@@ -749,14 +760,13 @@ function WorkflowPreviewLoaded({
           )}
         </span>
         {pillState === null ? null : <WorkflowStatusPill state={pillState} />}
-        <Icon
+        <ActivityRowIcon
+          state={activityState}
           name="ChevronDown"
           className={cn(
-            activityIconClass(activityState),
             "size-3.5 shrink-0 transition-transform duration-200",
             expanded && "rotate-180",
           )}
-          aria-hidden
         />
       </button>
       <WorkflowPhaseStrip

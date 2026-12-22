@@ -16,15 +16,15 @@ import {
   getGitStatusDisplay,
   SquashMergeInfo,
   type ThreadGitStatusDisplay,
-} from "@bb/shared-ui/git-status-display";
+} from "../git-status-display.js";
 import { cn } from "@bb/shared-ui/lib/utils";
-import { WorkspaceChangesList } from "@bb/shared-ui/workspace-changes-list";
+import { WorkspaceChangesList } from "../workspace-changes-list.js";
 import {
   renderChangeSummary,
   selectWorkspaceChangedFilesSection,
   toChangeTally,
   type WorkspaceChangedFilesSection,
-} from "@bb/shared-ui/workspace-change-summary";
+} from "../workspace-change-summary.js";
 import { useGitStatus } from "../queries.js";
 import {
   closeCommitDialog,
@@ -135,7 +135,7 @@ export function CommitDialogContent({
       <DialogHeader className="px-6 pt-5 pb-3">
         <DialogTitle>Commit changes</DialogTitle>
         <DialogDescription>
-          Create a commit from the current workspace changes.
+          Create a commit from the current uncommitted changes.
         </DialogDescription>
       </DialogHeader>
       <form className="space-y-4 px-6 pt-1 pb-5" onSubmit={handleSubmit}>

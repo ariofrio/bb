@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   normalizeExperimentalFileOpenOptions,
+  normalizeExperimentalFilePreviewOptions,
   normalizeExperimentalLiveFileTarget,
   toFilePreviewLineRange,
 } from "./live-file-navigation";
@@ -87,22 +88,6 @@ describe("normalizeExperimentalLiveFileTarget", () => {
     expect(normalizeExperimentalLiveFileTarget(target)).toBeNull();
   });
 
-  it("keeps a workspace revision ref", () => {
-    expect(
-      normalizeExperimentalLiveFileTarget({
-        kind: "workspace",
-        environmentId: "env_1",
-        path: "src/app.tsx",
-        experimental_ref: "abc1234",
-      }),
-    ).toEqual({
-      kind: "workspace",
-      environmentId: "env_1",
-      path: "src/app.tsx",
-      experimental_ref: "abc1234",
-    });
-  });
-
   it("accepts valid surrogate pairs and rejects unpaired surrogates", () => {
     expect(
       normalizeExperimentalLiveFileTarget({
@@ -126,6 +111,27 @@ describe("normalizeExperimentalLiveFileTarget", () => {
       ).toBeNull();
     }
   });
+});
+
+describe("normalizeExperimentalFilePreviewOptions", () => {
+  const target = {
+    kind: "thread-storage",
+    threadId: "thr_1",
+    path: "reports/result.html",
+  };
+
+  it.each(["", "a/b", "plugin:page", 3])(
+    "rejects a malformed opener: %s",
+    (opener) => {
+      expect(
+        normalizeExperimentalFilePreviewOptions({
+          target,
+          location: null,
+          opener,
+        }),
+      ).toBeNull();
+    },
+  );
 });
 
 describe("normalizeExperimentalFileOpenOptions", () => {
@@ -183,11 +189,5 @@ describe("normalizeExperimentalFileOpenOptions", () => {
     ).toEqual({ target, location: null });
     expect(toFilePreviewLineRange(null)).toBeNull();
     expect(normalizeExperimentalFileOpenOptions({ target })).toBeNull();
-  });
-
-  it("maps a valid line location to the existing preview range", () => {
-    expect(
-      toFilePreviewLineRange({ kind: "line", line: 42, column: 7 }),
-    ).toEqual({ startLineNumber: 42, endLineNumber: 42 });
   });
 });

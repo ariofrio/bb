@@ -35,6 +35,7 @@ export function sitemapXml(
 ): string {
   const pages: SitemapPage[] = [
     { path: "/" },
+    { path: "/download" },
     { path: "/blog" },
     { path: "/changelog" },
     { path: "/plugin-guide" },
@@ -49,6 +50,7 @@ export function sitemapXml(
 
   if (marketplace.status === "available") {
     pages.push({ path: "/marketplace" });
+    pages.push({ path: "/marketplace/publish" });
     for (const category of indexableMarketplaceCategories(
       marketplace.manifest,
     )) {

@@ -1,26 +1,34 @@
+import {
+  operationResponseSchema,
+  type OperationResponse,
+} from "@bb/server-contract";
 import { createPluginsArea } from "./plugins.js";
-import { createRetiredEnvironmentReads } from "./retired-environment-reads.js";
-import { z } from "zod";
+import { createRetiredEnvironmentMembers } from "./retired-environment-members.js";
 import {
   environmentSchema,
   type Environment,
+  type EnvironmentHolder,
   type EnvironmentStatus,
+  type JsonValue,
 } from "@bb/domain";
 import {
   commitActionResponseSchema,
+  environmentReposResponseSchema,
   updateEnvironmentRequestSchema,
   type CommitActionResponse,
   type EnvironmentArchiveThreadsResponse,
-  type EnvironmentDiffQuery,
-  type EnvironmentDiffViewedClearRequest,
-  type EnvironmentDiffViewedMarkRequest,
-  type EnvironmentDiffViewedResponse,
   type EnvironmentPathsQuery,
+  type EnvironmentReposResponse,
   type UpdateEnvironmentRequest,
-  type WorkspacePathListResponse,
+  type WorkspaceSearchPathListResponse,
   type SystemEnvironmentProvider,
 } from "@bb/server-contract";
-import { signalRequestArgs, type CreateSdkAreaArgs } from "./common.js";
+import {
+  booleanQueryValue,
+  decimalQueryValue,
+  signalRequestArgs,
+  type CreateSdkAreaArgs,
+} from "./common.js";
 
 export interface EnvironmentActionArgs {
   environmentId: string;
@@ -58,40 +66,43 @@ export type EnvironmentUpdateArgs = EnvironmentUpdateFields & {
   environmentId: string;
 };
 
-export type EnvironmentDiffArgs = EnvironmentDiffQuery & {
-  environmentId: string;
-  signal?: AbortSignal;
-};
-
 export interface EnvironmentCommitArgs {
   environmentId: string;
 }
 
-export type EnvironmentDiffViewedMarkArgs = EnvironmentDiffViewedMarkRequest & {
+export interface EnvironmentPathsArgs extends Omit<
+  EnvironmentPathsQuery,
+  "includeDirectories" | "includeFiles" | "limit"
+> {
   environmentId: string;
-};
+  includeDirectories: boolean | "true" | "false";
+  includeFiles: boolean | "true" | "false";
+  limit?: number | string;
+  signal?: AbortSignal;
+}
 
-export type EnvironmentDiffViewedClearArgs =
-  EnvironmentDiffViewedClearRequest & {
-    environmentId: string;
-  };
-
-export interface EnvironmentPathsArgs extends EnvironmentPathsQuery {
+export interface EnvironmentReposArgs {
   environmentId: string;
   signal?: AbortSignal;
 }
 
 export type EnvironmentArchiveThreadsResult = EnvironmentArchiveThreadsResponse;
 export type EnvironmentCommitResult = CommitActionResponse;
-export type EnvironmentDiffViewedResult = EnvironmentDiffViewedResponse;
 export type EnvironmentGetResult = Environment;
-export type EnvironmentPathsResult = WorkspacePathListResponse;
+export type EnvironmentPathsResult = WorkspaceSearchPathListResponse;
 export type EnvironmentUpdateResult = Environment;
 export interface EnvironmentListArgs {
   environmentProviderId?: string;
+  /** Only environments with this holder: `"user"`, `"plugin:<pluginId>"` or `"thread:<threadId>"`. */
+  heldBy?: EnvironmentHolder;
   hostId?: string;
   instanceKey?: string;
-  limit?: number;
+  /**
+   * Page size. A caller that needs every row pages with `offset` until a
+   * page comes back shorter than its `limit`.
+   */
+  limit: number;
+  /** Rows to skip, in the list's own order; defaults to 0. */
   offset?: number;
   path?: string;
   projectId?: string;
@@ -99,10 +110,48 @@ export interface EnvironmentListArgs {
   status?: EnvironmentStatus;
 }
 export type EnvironmentListResult = Environment[];
+interface EnvironmentCreateBaseArgs {
+  projectId: string;
+  /** Defaults to the project's default checkout machine. */
+  hostId?: string;
+  /**
+   * Instead of `hostId`: an existing machine, or a new one started from a
+   * machine provider for this environment. Experimental: see docs/api_to_audit.md.
+   */
+  machine?:
+    | { type: "existing"; hostId: string }
+    | { type: "new"; machineProviderId: string; inputs?: JsonValue | null };
+  /**
+   * Defaults to the Worktree provider (Personal folder for the personal
+   * project). A provider id that starts its own machine is accepted too.
+   */
+  provider?: { id: string; inputs?: JsonValue };
+  name?: string;
+  /** Resolve once the environment is ready, and throw if it fails. Defaults to false. */
+  wait?: boolean;
+  signal?: AbortSignal;
+}
+/**
+ * `hold: "user"` keeps the environment until the user deletes it and lets
+ * threads join it. `hold: "plugin"` keeps it for plugin `pluginId`: threads
+ * cannot join it, and it loses the hold when that plugin's provider hands it
+ * to a new thread from `create`, or when that plugin is disabled or
+ * uninstalled. `hold: "thread"` keeps it for thread `threadId`, the way a
+ * thread keeps the environment it runs in: bb removes it after that thread is
+ * archived or deleted, and a machine started for it belongs to that thread
+ * too. Experimental: see docs/api_to_audit.md.
+ */
+export type EnvironmentCreateArgs = EnvironmentCreateBaseArgs &
+  (
+    | { hold: "user" }
+    | { hold: "plugin"; pluginId: string }
+    | { hold: "thread"; threadId: string }
+  );
+export type EnvironmentCreateResult = Environment;
 export interface EnvironmentDeleteArgs {
   environmentId: string;
 }
-export type EnvironmentDeleteResult = { ok: true };
+export type EnvironmentDeleteResult = OperationResponse;
 export interface EnvironmentListProvidersArgs {
   projectId?: string;
   hostId?: string;
@@ -110,32 +159,35 @@ export interface EnvironmentListProvidersArgs {
 }
 export type EnvironmentListProvidersResult = SystemEnvironmentProvider[];
 
-const okResponseSchema = z.object({ ok: z.literal(true) });
-
 export interface EnvironmentsArea {
+  /** Create an environment before any thread exists; setup runs as for a thread. Experimental: see docs/api_to_audit.md. */
+  experimental_create(
+    args: EnvironmentCreateArgs,
+  ): Promise<EnvironmentCreateResult>;
   experimental_cleanup(
     args: EnvironmentActionArgs & { recover?: boolean },
-  ): Promise<{ ok: true }>;
+  ): Promise<OperationResponse>;
   archiveThreads(
     args: EnvironmentActionArgs,
   ): Promise<EnvironmentArchiveThreadsResult>;
   commit(args: EnvironmentCommitArgs): Promise<EnvironmentCommitResult>;
-  experimental_diffViewed(
-    args: EnvironmentDiffArgs & { paths?: string[] },
-  ): Promise<EnvironmentDiffViewedResult>;
-  experimental_markDiffViewed(
-    args: EnvironmentDiffViewedMarkArgs,
-  ): Promise<{ ok: true }>;
-  experimental_clearDiffViewed(
-    args: EnvironmentDiffViewedClearArgs,
-  ): Promise<{ ok: true }>;
   get(args: EnvironmentGetArgs): Promise<EnvironmentGetResult>;
-  list(args?: EnvironmentListArgs): Promise<EnvironmentListResult>;
+  /**
+   * A page of the environments that match every filter given; `limit`, the
+   * page size, is required. `heldBy` is `"user"`, `"plugin:<pluginId>"` or
+   * `"thread:<threadId>"`. Destroyed environments are listed only with
+   * `status: "destroyed"`.
+   */
+  list(args: EnvironmentListArgs): Promise<EnvironmentListResult>;
   listProviders(
     args?: EnvironmentListProvidersArgs,
   ): Promise<EnvironmentListProvidersResult>;
   delete(args: EnvironmentDeleteArgs): Promise<EnvironmentDeleteResult>;
   paths(args: EnvironmentPathsArgs): Promise<EnvironmentPathsResult>;
+  /** Git repositories of a ready environment: its main folder, extra folders, and repos found inside them. Experimental: see docs/api_to_audit.md. */
+  experimental_repos(
+    args: EnvironmentReposArgs,
+  ): Promise<EnvironmentReposResponse>;
   update(args: EnvironmentUpdateArgs): Promise<EnvironmentUpdateResult>;
 }
 
@@ -152,26 +204,15 @@ function environmentUpdateJson(
   return updateEnvironmentRequestSchema.parse(request);
 }
 
-function environmentDiffQuery(args: EnvironmentDiffArgs): EnvironmentDiffQuery {
-  switch (args.target) {
-    case "uncommitted":
-      return { target: args.target };
-    case "branch_committed":
-    case "all":
-      return { target: args.target, mergeBaseBranch: args.mergeBaseBranch };
-    case "commit":
-      return { target: args.target, sha: args.sha };
-  }
-}
-
 function environmentPathsQuery(
   args: EnvironmentPathsArgs,
 ): EnvironmentPathsQuery {
   return {
-    includeDirectories: args.includeDirectories,
-    includeFiles: args.includeFiles,
-    limit: args.limit,
+    includeDirectories: booleanQueryValue(args.includeDirectories),
+    includeFiles: booleanQueryValue(args.includeFiles),
+    limit: decimalQueryValue(args.limit),
     query: args.query,
+    ...(args.folders === undefined ? {} : { folders: args.folders }),
   };
 }
 
@@ -198,48 +239,6 @@ export function createEnvironmentsArea(
       );
       return commitActionResponseSchema.parse(body);
     },
-    async experimental_diffViewed(input) {
-      if (input.paths !== undefined) {
-        return transport.readJson(
-          transport.api.v1.environments[":id"].diff.viewed.$post(
-            {
-              param: { id: input.environmentId },
-              json: { ...environmentDiffQuery(input), paths: input.paths },
-            },
-            ...signalRequestArgs(input.signal),
-          ),
-        );
-      }
-      return transport.readJson(
-        transport.api.v1.environments[":id"].diff.viewed.$get(
-          {
-            param: { id: input.environmentId },
-            query: environmentDiffQuery(input),
-          },
-          ...signalRequestArgs(input.signal),
-        ),
-      );
-    },
-    async experimental_markDiffViewed(input) {
-      return transport.readJson(
-        transport.api.v1.environments[":id"].diff.viewed.$put({
-          param: { id: input.environmentId },
-          json: {
-            target: input.target,
-            path: input.path,
-            revision: input.revision,
-          },
-        }),
-      );
-    },
-    async experimental_clearDiffViewed(input) {
-      return transport.readJson(
-        transport.api.v1.environments[":id"].diff.viewed.$delete({
-          param: { id: input.environmentId },
-          json: { target: input.target, path: input.path },
-        }),
-      );
-    },
     async list(input) {
       return transport.readJson(
         transport.api.v1.environments.$get(
@@ -252,6 +251,7 @@ export function createEnvironmentsArea(
               ...(input?.environmentProviderId === undefined
                 ? {}
                 : { environmentProviderId: input.environmentProviderId }),
+              ...(input?.heldBy === undefined ? {} : { heldBy: input.heldBy }),
               ...(input?.instanceKey === undefined
                 ? {}
                 : { instanceKey: input.instanceKey }),
@@ -285,6 +285,50 @@ export function createEnvironmentsArea(
       );
       return response.providers;
     },
+    async experimental_create(input) {
+      const body = await transport.readJson(
+        transport.api.v1.environments.$post(
+          {
+            json: {
+              projectId: input.projectId,
+              ...(input.hostId === undefined ? {} : { hostId: input.hostId }),
+              ...(input.machine === undefined
+                ? {}
+                : { machine: input.machine }),
+              ...(input.provider === undefined
+                ? {}
+                : { provider: input.provider }),
+              ...(input.name === undefined ? {} : { name: input.name }),
+              heldBy:
+                input.hold === "user"
+                  ? "user"
+                  : input.hold === "thread"
+                    ? `thread:${input.threadId}`
+                    : `plugin:${input.pluginId}`,
+            },
+          },
+          ...signalRequestArgs(input.signal),
+        ),
+      );
+      let environment = environmentSchema.parse(body);
+      if (input.wait !== true) return environment;
+      for (;;) {
+        input.signal?.throwIfAborted();
+        if (environment.status === "ready") return environment;
+        if (
+          environment.status === "error" ||
+          environment.status === "destroyed"
+        )
+          throw new Error(
+            environment.statusMessage ?? "Environment creation failed",
+          );
+        await new Promise<void>((resolve) => setTimeout(resolve, 1000));
+        environment = await this.get({
+          environmentId: environment.id,
+          signal: input.signal,
+        });
+      }
+    },
     async experimental_cleanup(input) {
       return transport.readJson(
         transport.api.v1.environments[":id"]["cleanup"].$post({
@@ -299,7 +343,7 @@ export function createEnvironmentsArea(
           param: { id: input.environmentId },
         }),
       );
-      return okResponseSchema.parse(body);
+      return operationResponseSchema.parse(body);
     },
     async get(input) {
       const body = await transport.readJson(
@@ -311,6 +355,15 @@ export function createEnvironmentsArea(
         ),
       );
       return environmentSchema.parse(body);
+    },
+    async experimental_repos(input) {
+      const body = await transport.readJson(
+        transport.api.v1.environments[":id"].repos.$get(
+          { param: { id: input.environmentId } },
+          ...signalRequestArgs(input.signal),
+        ),
+      );
+      return environmentReposResponseSchema.parse(body);
     },
     async paths(input) {
       return transport.readJson(
@@ -334,6 +387,6 @@ export function createEnvironmentsArea(
   };
   return Object.assign(
     area,
-    createRetiredEnvironmentReads(createPluginsArea(args).callRpc),
+    createRetiredEnvironmentMembers(createPluginsArea(args).callRpc),
   );
 }

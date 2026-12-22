@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   createPluginArtifact,
   createPluginStateSnapshot,
-  getInstalledPluginRegistration,
+  getInstalledPlugin,
   listPluginArtifacts,
   upsertInstalledPlugin,
   type DbConnection,
@@ -73,7 +73,6 @@ function installGitRow(
     rootDir: args.rootDir,
     version: "1.0.0",
     enabled: true,
-    enabledFollowsDefault: false,
   });
 }
 
@@ -135,6 +134,7 @@ describe("plugin cache pruning", () => {
       registrationPath: null,
       status,
       rollbackCandidateVersion: status === "ready" ? null : "candidate",
+      rollbackCandidateLabel: status === "ready" ? null : "candidate",
       rollbackSourceFingerprint: status === "ready" ? null : "source",
       rollbackBbVersion: status === "ready" ? null : "1.0.0",
       rollbackSdkVersion: status === "ready" ? null : "0.6.0",
@@ -281,7 +281,6 @@ describe("plugin cache pruning", () => {
           rootDir,
           version: "1.0.0",
           enabled: true,
-          enabledFollowsDefault: false,
         });
         protectedRoots.push(rootDir);
       }
@@ -304,6 +303,7 @@ describe("plugin cache pruning", () => {
           ...args,
           now: Date.now() + 1,
           retentionMs: 0,
+          snapshotsCreatedBefore: 0,
         });
       }
 
@@ -416,7 +416,7 @@ describe("git plugin cache lifecycle", () => {
   });
 
   function activeRoot(): string {
-    const registration = getInstalledPluginRegistration(db, "cached");
+    const registration = getInstalledPlugin(db, "cached");
     const artifact = listPluginArtifacts(db, "cached").find(
       (candidate) => candidate.id === registration?.activeArtifactId,
     );

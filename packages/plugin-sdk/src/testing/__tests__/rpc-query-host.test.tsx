@@ -8,7 +8,11 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { QueryClient } from "@tanstack/react-query";
-import { createRpcQueryHooks } from "../../internal/rpc-query-host.js";
+import { invalidateTags, pluginTagScope } from "@bb/query-tags";
+import {
+  createRpcQueryHooks,
+  RPC_READ_TIMEOUT_MS,
+} from "../../internal/rpc-query-host.js";
 import { afterEach, expect, it, vi } from "vitest";
 import { z } from "zod";
 import {
@@ -537,6 +541,63 @@ it("keeps a keyed hook's refetch stable while its keys change", async () => {
   }
 });
 
+it("keeps plain and keyed results identical across renders that change nothing", async () => {
+  const client = new QueryClient();
+  const call = vi.fn(async (_plugin: string, method: string) =>
+    method === "rows" ? { a: 1 } : { ready: true },
+  );
+  const host = {
+    pluginId: "demo",
+    queryClient: client,
+    subscribe: () => () => {},
+    call,
+  };
+  const contract = defineRpcContract({
+    read: {
+      input: z.object({ v: z.number() }),
+      output: z.object({ ready: z.boolean() }),
+    },
+    rows: {
+      input: z.object({ keys: z.array(z.string()) }),
+      output: z.record(z.string(), z.number()),
+    },
+  });
+  const hooks = createRpcQueryHooks(() => host);
+  const probe = renderHook(
+    ({ tick }: { tick: number }) => ({
+      tick,
+      plain: hooks.experimental_useRpcQuery({
+        contract,
+        method: "read",
+        input: { v: 1 },
+      }),
+      keyed: hooks.experimental_useRpcKeyedQuery({
+        contract,
+        method: "rows",
+        keys: ["a"],
+      }),
+    }),
+    { initialProps: { tick: 0 } },
+  );
+  try {
+    await waitFor(() => {
+      expect(probe.result.current.plain.data).toEqual({ ready: true });
+      expect(probe.result.current.keyed.data).toEqual({ a: 1 });
+    });
+    const { plain, keyed } = probe.result.current;
+    const reads = call.mock.calls.length;
+
+    probe.rerender({ tick: 1 });
+
+    expect(probe.result.current.plain).toBe(plain);
+    expect(probe.result.current.keyed).toBe(keyed);
+    expect(call.mock.calls.length).toBe(reads);
+  } finally {
+    probe.unmount();
+    client.clear();
+  }
+});
+
 it("keeps cached rows on screen while a keyed hook is disabled and re-enables without a re-read", async () => {
   const client = new QueryClient();
   const reads: string[][] = [];
@@ -575,6 +636,72 @@ it("keeps cached rows on screen while a keyed hook is disabled and re-enables wi
     probe.rerender({ enabled: true });
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(reads).toEqual([["a"]]);
+  } finally {
+    probe.unmount();
+    client.clear();
+  }
+});
+
+it("abandons a keyed read whose response never arrives and rereads for changes it absorbed", async () => {
+  vi.useFakeTimers();
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  let value = 1;
+  const signals: (AbortSignal | undefined)[] = [];
+  let lose = false;
+  const host = {
+    pluginId: "demo",
+    queryClient: client,
+    subscribe: () => () => {},
+    call: (
+      _plugin: string,
+      _method: string,
+      input: unknown,
+      signal?: AbortSignal,
+    ) => {
+      signals.push(signal);
+      if (lose) {
+        lose = false;
+        return new Promise<never>(() => {});
+      }
+      const { keys } = input as { keys: string[] };
+      return Promise.resolve(
+        Object.fromEntries(keys.map((key) => [key, value])),
+      );
+    },
+  };
+  const contract = defineRpcContract({
+    rows: {
+      input: z.object({ keys: z.array(z.string()) }),
+      output: z.record(z.string(), z.number()),
+      keyTags: (key) => [`row:${key}`],
+    },
+  });
+  const hooks = createRpcQueryHooks(() => host);
+  const probe = renderHook(() =>
+    hooks.experimental_useRpcKeyedQuery({
+      contract,
+      method: "rows",
+      keys: ["a"],
+    }),
+  );
+  try {
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(probe.result.current.data).toEqual({ a: 1 });
+    lose = true;
+    void invalidateTags(client, pluginTagScope("demo"), ["row:a"]);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(signals).toHaveLength(2);
+    value = 2;
+    void invalidateTags(client, pluginTagScope("demo"), ["row:a"]);
+    await act(() => vi.advanceTimersByTimeAsync(RPC_READ_TIMEOUT_MS - 1));
+    expect(signals).toHaveLength(2);
+    expect(probe.result.current.data).toEqual({ a: 1 });
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(signals[1]?.aborted).toBe(true);
+    expect(signals).toHaveLength(3);
+    expect(probe.result.current.data).toEqual({ a: 2 });
   } finally {
     probe.unmount();
     client.clear();

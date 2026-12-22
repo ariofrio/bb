@@ -30,33 +30,15 @@ const GH_PR_VIEW_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const GH_PR_ACTION_TIMEOUT_MS = 60_000;
 const GH_PR_ACTION_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 
-const GH_PR_VIEW_JSON_FIELDS = [
-  "number",
-  "title",
-  "state",
-  "url",
-  "isDraft",
-  "autoMergeRequest",
-  "baseRefName",
-  "headRefName",
-  "headRefOid",
-  "updatedAt",
-  "statusCheckRollup",
-  "reviewDecision",
-  "reviewRequests",
-  "mergeStateStatus",
-  "mergeable",
-].join(",");
-
 interface GetPullRequestForCurrentBranchArgs {
   cwd: string;
   localBranch: string;
   refresh: boolean;
 }
 
-interface RunPullRequestActionForCurrentBranchArgs {
+interface RunPullRequestActionArgs {
   cwd: string;
-  localBranch: string;
+  url: string;
   action: HostPullRequestAction;
 }
 
@@ -226,9 +208,47 @@ function normalizeCheckName(object: JsonObject): string {
   if (explicitName && explicitName.trim()) return explicitName.trim();
   const context = getString(object, "context");
   if (context && context.trim()) return context.trim();
-  const workflowName = getString(object, "workflowName");
-  if (workflowName && workflowName.trim()) return workflowName.trim();
   return "Unnamed check";
+}
+
+interface CheckWorkflowRun {
+  workflow: string;
+  runNumber: number;
+}
+
+const checkWorkflowRuns = new WeakMap<
+  GitHubPullRequestCheck,
+  CheckWorkflowRun
+>();
+
+function normalizeCheckWorkflowRun(
+  object: JsonObject,
+): CheckWorkflowRun | null {
+  const run = asObject(asObject(object.checkSuite)?.workflowRun);
+  if (run === null) return null;
+  const workflowId = getNumber(asObject(run.workflow) ?? {}, "databaseId");
+  const event = getString(run, "event");
+  const runNumber = getNumber(run, "runNumber");
+  if (workflowId === null || event === null || runNumber === null) return null;
+  return { workflow: `${workflowId}:${event}`, runNumber };
+}
+
+function dropSupersededWorkflowRuns(
+  checks: GitHubPullRequestCheck[],
+): GitHubPullRequestCheck[] {
+  const latestRuns = new Map<string, number>();
+  for (const check of checks) {
+    const run = checkWorkflowRuns.get(check);
+    if (run === undefined) continue;
+    latestRuns.set(
+      run.workflow,
+      Math.max(latestRuns.get(run.workflow) ?? 0, run.runNumber),
+    );
+  }
+  return checks.filter((check) => {
+    const run = checkWorkflowRuns.get(check);
+    return run === undefined || run.runNumber === latestRuns.get(run.workflow);
+  });
 }
 
 function normalizeChecks(value: unknown): GitHubPullRequestCheck[] {
@@ -279,9 +299,8 @@ function normalizeGitHubPullRequestView(
     updatedAt: getString(object, "updatedAt"),
     checks: normalizeChecks(object.statusCheckRollup),
     reviewDecision: normalizeReviewDecision(object.reviewDecision),
-    reviewRequestCount: Array.isArray(object.reviewRequests)
-      ? object.reviewRequests.length
-      : (getNumber(asObject(object.reviewRequests) ?? {}, "totalCount") ?? 0),
+    reviewRequestCount:
+      getNumber(asObject(object.reviewRequests) ?? {}, "totalCount") ?? 0,
     mergeStateStatus: normalizeMergeStateStatus(object.mergeStateStatus),
     mergeable: normalizeMergeable(object.mergeable),
   };
@@ -304,16 +323,15 @@ function getMergeMethodFlag(
 
 function buildPullRequestActionArgs(
   action: HostPullRequestAction,
-  selector: string | null,
+  url: string,
 ): string[] {
-  const target = selector ? [selector] : [];
   switch (action.operation) {
     case "ready":
-      return ["pr", "ready", ...target];
+      return ["pr", "ready", url];
     case "draft":
-      return ["pr", "ready", ...target, "--undo"];
+      return ["pr", "ready", url, "--undo"];
     case "merge":
-      return ["pr", "merge", ...target, getMergeMethodFlag(action.method)];
+      return ["pr", "merge", url, getMergeMethodFlag(action.method)];
   }
 }
 
@@ -450,20 +468,13 @@ function runGh(
   );
 }
 
-export function parseGitHubPullRequestView(
-  stdout: string,
-): GitHubPullRequestView | null {
-  const trimmed = stdout.trim();
-  if (!trimmed) {
-    return null;
-  }
-  let json: unknown;
+function parsePullRequestViewUrl(stdout: string): string | null {
   try {
-    json = JSON.parse(trimmed);
+    const url = getString(asObject(JSON.parse(stdout)) ?? {}, "url");
+    return url === null ? null : new URL(url).toString();
   } catch {
     return null;
   }
-  return normalizeGitHubPullRequestView(json);
 }
 
 const GH_NO_PULL_REQUEST_PATTERN = /no pull requests found for branch/iu;
@@ -471,6 +482,7 @@ const GH_NO_PULL_REQUEST_PATTERN = /no pull requests found for branch/iu;
 type PullRequestTargetLookup =
   | { outcome: "current-branch" }
   | { outcome: "upstream-branch"; selector: string }
+  | { outcome: "pull-request-ref"; url: string }
   | Extract<HostPullRequestLookup, { outcome: "unavailable" }>;
 
 interface GitRemoteRepository {
@@ -589,10 +601,13 @@ function parseGitRemoteRepository(
   return { host: host.toLowerCase(), owner, repository };
 }
 
-async function getPullRequestTarget(
+type BranchConfigRead =
+  | { outcome: "read"; config: Map<string, string> }
+  | Extract<HostPullRequestLookup, { outcome: "unavailable" }>;
+
+async function readBranchConfig(
   args: Pick<GetPullRequestForCurrentBranchArgs, "cwd" | "localBranch">,
-): Promise<PullRequestTargetLookup> {
-  const branchConfigPrefix = `branch.${args.localBranch}`;
+): Promise<BranchConfigRead> {
   const escapedBranch = escapeGitConfigRegexp(args.localBranch);
   let configResult: GitCommandResult;
   try {
@@ -601,7 +616,7 @@ async function getPullRequestTarget(
         "config",
         "--null",
         "--get-regexp",
-        `^(branch\\.${escapedBranch}\\.(remote|merge)|remote\\..*\\.url)$`,
+        `^(branch\\.${escapedBranch}\\.(remote|merge|pushremote)|remote\\.pushdefault|remote\\..*\\.(url|gh-resolved))$`,
       ],
       {
         cwd: args.cwd,
@@ -621,17 +636,44 @@ async function getPullRequestTarget(
       configResult.stderr.trim(),
     );
   }
+  return {
+    outcome: "read",
+    config: parseNullTerminatedGitConfig(configResult.stdout),
+  };
+}
 
-  const config = parseNullTerminatedGitConfig(configResult.stdout);
+function getPullRequestTarget(
+  localBranch: string,
+  config: Map<string, string>,
+): PullRequestTargetLookup {
+  const branchConfigPrefix = `branch.${localBranch}`;
   const remote = config.get(`${branchConfigPrefix}.remote`) ?? "";
   const remoteRef = config.get(`${branchConfigPrefix}.merge`) ?? "";
   const remoteBranchPrefix = "refs/heads/";
+  const pullRequestNumber = /^refs\/pull\/([1-9]\d*)\/head$/u.exec(
+    remoteRef,
+  )?.[1];
+  if (remote && remote !== "." && pullRequestNumber !== undefined) {
+    const repository = parseGitRemoteRepository(
+      config.get(`remote.${remote}.url`) ?? remote,
+    );
+    if (!repository) {
+      return gitUpstreamLookupUnavailable(
+        "Could not safely resolve the configured upstream repository",
+        "the pull request upstream must use a supported GitHub remote URL",
+      );
+    }
+    return {
+      outcome: "pull-request-ref",
+      url: `https://${repository.host}/${repository.owner}/${repository.repository}/pull/${pullRequestNumber}`,
+    };
+  }
   if (!remote || remote === "." || !remoteRef.startsWith(remoteBranchPrefix)) {
     return { outcome: "current-branch" };
   }
 
   const upstreamBranch = remoteRef.slice(remoteBranchPrefix.length);
-  if (!upstreamBranch || upstreamBranch === args.localBranch) {
+  if (!upstreamBranch || upstreamBranch === localBranch) {
     return { outcome: "current-branch" };
   }
 
@@ -687,26 +729,15 @@ function parseGhRepoOverride(value: string): GitRemoteRepository | null {
   return null;
 }
 
-async function resolveBranchReadTarget(
-  args: Pick<GetPullRequestForCurrentBranchArgs, "cwd" | "localBranch">,
-  target: Exclude<PullRequestTargetLookup, { outcome: "unavailable" }>,
-): Promise<Extract<ReadTarget, { kind: "branch" }> | null> {
-  const branchKey = `branch.${args.localBranch}`;
-  const escapedBranch = escapeGitConfigRegexp(args.localBranch);
-  const configResult = await runGit(
-    [
-      "config",
-      "--null",
-      "--get-regexp",
-      `^(branch\\.${escapedBranch}\\.(remote|pushremote)|remote\\.pushdefault|remote\\..*\\.(url|gh-resolved))$`,
-    ],
-    {
-      cwd: args.cwd,
-      allowFailure: true,
-      timeoutMs: GIT_UPSTREAM_LOOKUP_TIMEOUT_MS,
-    },
-  );
-  const config = parseNullTerminatedGitConfig(configResult.stdout);
+function resolveBranchReadTarget(
+  localBranch: string,
+  config: Map<string, string>,
+  target: Extract<
+    PullRequestTargetLookup,
+    { outcome: "current-branch" | "upstream-branch" }
+  >,
+): Extract<ReadTarget, { kind: "branch" }> | null {
+  const branchKey = `branch.${localBranch}`;
   const remotes: {
     name: string;
     repository: GitRemoteRepository;
@@ -765,7 +796,7 @@ async function resolveBranchReadTarget(
     host: base.host,
     owner: base.owner,
     repository: base.repository,
-    branch: args.localBranch,
+    branch: localBranch,
     headOwner:
       pushRepository === null || sameOwner(pushRepository.owner)
         ? null
@@ -776,9 +807,18 @@ async function resolveBranchReadTarget(
 export async function prepareCurrentBranchRead(
   args: GetPullRequestForCurrentBranchArgs,
 ): Promise<PreparedRead> {
-  const target = await getPullRequestTarget(args);
+  const branchConfig = await readBranchConfig(args);
+  if (branchConfig.outcome === "unavailable")
+    return preparedResult(branchConfig);
+  const target = getPullRequestTarget(args.localBranch, branchConfig.config);
   if (target.outcome === "unavailable") return preparedResult(target);
-  const branchTarget = await resolveBranchReadTarget(args, target);
+  if (target.outcome === "pull-request-ref")
+    return prepareUrlRead(target.url, args.cwd);
+  const branchTarget = resolveBranchReadTarget(
+    args.localBranch,
+    branchConfig.config,
+    target,
+  );
   if (branchTarget !== null)
     return prepareRead(
       branchTarget,
@@ -791,7 +831,7 @@ export async function prepareCurrentBranchRead(
     "view",
     ...(target.outcome === "upstream-branch" ? [target.selector] : []),
     "--json",
-    GH_PR_VIEW_JSON_FIELDS,
+    "url",
   ];
   return {
     kind: "direct",
@@ -803,21 +843,13 @@ export async function prepareCurrentBranchRead(
           timeoutMs: GH_PR_VIEW_TIMEOUT_MS,
           maxBuffer: GH_PR_VIEW_MAX_BUFFER_BYTES,
         });
-        const pr = parseGitHubPullRequestView(stdout);
-        if (pr === null)
+        const url = parsePullRequestViewUrl(stdout);
+        if (url === null)
           return {
             outcome: "unavailable",
             message: "gh pr view returned unparseable output",
           };
-        if (pr.isDraft || pr.state !== "OPEN")
-          return {
-            outcome: "found",
-            pullRequest: { ...pr, inMergeQueue: false },
-          };
-        const full = await getPullRequestByUrl(pr.url, args.cwd);
-        return full.outcome === "found"
-          ? full
-          : { outcome: "found", pullRequest: pr };
+        return await getPullRequestByUrl(url, args.cwd);
       } catch (error) {
         return classifyPullRequestViewError(error);
       }
@@ -831,17 +863,10 @@ export async function getPullRequestForCurrentBranch(
   return startRead(await prepareCurrentBranchRead(args));
 }
 
-export async function runPullRequestActionForCurrentBranch(
-  args: RunPullRequestActionForCurrentBranchArgs,
+export async function runPullRequestAction(
+  args: RunPullRequestActionArgs,
 ): Promise<{ ok: true } | { ok: false; message: string }> {
-  const target = await getPullRequestTarget(args);
-  if (target.outcome === "unavailable") {
-    return { ok: false, message: target.message };
-  }
-  const ghArgs = buildPullRequestActionArgs(
-    args.action,
-    target.outcome === "upstream-branch" ? target.selector : null,
-  );
+  const ghArgs = buildPullRequestActionArgs(args.action, args.url);
   try {
     await runGh(ghArgs, {
       priority: "interactive",
@@ -887,13 +912,6 @@ export function preparedResult(result: HostPullRequestLookup): PreparedRead {
 }
 
 const MAX_DOCUMENT_READS = 25;
-const MAX_DOCUMENT_NODES = 500_000;
-
-function readNodes(target: ReadTarget): number {
-  return target.kind === "branch"
-    ? BRANCH_PULL_REQUESTS_PAGE * (1 + PULL_REQUEST_NODES)
-    : PULL_REQUEST_NODES;
-}
 
 const batches = new Map<string, QueuedRead[]>();
 const pendingReads = new Map<string, Promise<HostPullRequestLookup>>();
@@ -936,17 +954,16 @@ async function credentialKey(
     .digest("hex");
 }
 
-const REVIEW_REQUESTS_PAGE = 100;
 const CHECK_CONTEXTS_PAGE = 100;
 const BRANCH_PULL_REQUESTS_PAGE = 100;
-const PULL_REQUEST_NODES = REVIEW_REQUESTS_PAGE + 1 + CHECK_CONTEXTS_PAGE;
 
 function fields(cursor: string | null, mergeQueue: boolean): string {
   return `number title state url isDraft autoMergeRequest { enabledAt }${mergeQueue ? " isInMergeQueue" : ""}
-    baseRefName headRefName headRefOid updatedAt reviewDecision reviewRequests(first: ${REVIEW_REQUESTS_PAGE}) { totalCount }
+    baseRefName headRefName headRefOid updatedAt reviewDecision reviewRequests(first: 0) { totalCount }
     mergeStateStatus mergeable isCrossRepository headRepositoryOwner { login }
     commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: ${CHECK_CONTEXTS_PAGE}${cursor === null ? "" : `, after: ${JSON.stringify(cursor)}`}) {
-      nodes { ... on CheckRun { name status conclusion detailsUrl startedAt }
+      nodes { ... on CheckRun { name status conclusion detailsUrl startedAt
+          checkSuite { workflowRun { runNumber event workflow { databaseId } } } }
         ... on StatusContext { context state targetUrl createdAt } }
       pageInfo { hasNextPage endCursor }
     } } } } }`;
@@ -962,6 +979,9 @@ function selection(
   return `${alias}: repository(owner: ${JSON.stringify(target.owner)}, name: ${JSON.stringify(target.repository)}) {
     defaultBranchRef { name }
     pullRequests(headRefName: ${JSON.stringify(target.branch)}, first: ${BRANCH_PULL_REQUESTS_PAGE}, orderBy: {field: CREATED_AT, direction: DESC}) {
+      nodes { url state isCrossRepository headRepositoryOwner { login } }
+    }
+    newest: pullRequests(headRefName: ${JSON.stringify(target.branch)}, first: 1, orderBy: {field: CREATED_AT, direction: DESC}) {
       nodes { ${fields(null, mergeQueue)} }
     }
   }`;
@@ -1008,22 +1028,48 @@ async function decodeRead(
             : [];
         })
       : [];
-    raw = candidates.find((pr) => pr.state === "OPEN") ?? candidates[0] ?? null;
-    if (raw === null) return { outcome: "none" };
+    const match =
+      candidates.find((pr) => pr.state === "OPEN") ?? candidates[0] ?? null;
+    if (match === null) return { outcome: "none" };
+    const url = getString(match, "url");
+    if (url === null)
+      return {
+        outcome: "unavailable",
+        message: "GitHub returned an invalid pull request",
+      };
+    const newestNodes = asObject(raw.newest)?.nodes;
+    const newest = asObject(Array.isArray(newestNodes) ? newestNodes[0] : null);
+    if (newest === null || getString(newest, "url") !== url)
+      return enqueueRead(
+        { kind: "url", host: target.host, url, cursor: null },
+        entry.cwd,
+        entry.env,
+      );
+    raw = newest;
   }
   const commits = asObject(raw.commits);
   const nodes = Array.isArray(commits?.nodes) ? commits.nodes : [];
   const commit = asObject(asObject(nodes[0])?.commit);
   const contexts = asObject(asObject(commit?.statusCheckRollup)?.contexts);
+  const contextNodes = Array.isArray(contexts?.nodes)
+    ? contexts.nodes.flatMap((node): JsonObject[] => {
+        const object = asObject(node);
+        return object === null ? [] : [object];
+      })
+    : [];
   const view = normalizeGitHubPullRequestView({
     ...raw,
-    statusCheckRollup: contexts?.nodes ?? [],
+    statusCheckRollup: contextNodes,
   });
   if (view === null)
     return {
       outcome: "unavailable",
       message: "GitHub returned an invalid pull request",
     };
+  view.checks.forEach((check, index) => {
+    const run = normalizeCheckWorkflowRun(contextNodes[index] ?? {});
+    if (run !== null) checkWorkflowRuns.set(check, run);
+  });
   view.inMergeQueue =
     view.isDraft || view.state !== "OPEN"
       ? false
@@ -1052,6 +1098,7 @@ async function decodeRead(
       };
     view.checks.push(...next.pullRequest.checks);
   }
+  view.checks = dropSupersededWorkflowRuns(view.checks);
   return { outcome: "found", pullRequest: view };
 }
 
@@ -1119,24 +1166,8 @@ async function flushBatch(group: string): Promise<void> {
   const queued = batches.get(group);
   if (queued === undefined) return;
   batches.delete(group);
-  const chunks: QueuedRead[][] = [];
-  let nodes = 0;
-  for (const entry of queued) {
-    const entryNodes = readNodes(entry.target);
-    const current = chunks.at(-1);
-    if (
-      current === undefined ||
-      current.length === MAX_DOCUMENT_READS ||
-      nodes + entryNodes > MAX_DOCUMENT_NODES
-    ) {
-      chunks.push([entry]);
-      nodes = entryNodes;
-      continue;
-    }
-    current.push(entry);
-    nodes += entryNodes;
-  }
-  for (const entries of chunks) {
+  for (let start = 0; start < queued.length; start += MAX_DOCUMENT_READS) {
+    const entries = queued.slice(start, start + MAX_DOCUMENT_READS);
     const paused = pausedUntil.get(group) ?? 0;
     if (paused > Date.now()) {
       for (const entry of entries)

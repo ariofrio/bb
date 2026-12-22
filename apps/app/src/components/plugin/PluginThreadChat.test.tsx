@@ -3,22 +3,16 @@
 import { LazyPluginThreadChat } from "./LazyPluginThreadChat";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import {
-  beforeAll,
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-} from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sdk } from "@/lib/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { pluginSdkAppImplementation } from "@/lib/plugin-sdk-app-impl";
 import { ThreadTimelineNavigationProvider } from "@/components/thread/timeline/ThreadTimelineNavigationContext";
+import type { ThreadTimelineLocalFileLinkHandler } from "@/components/thread/timeline/types";
+import { AppNavigationHostProvider } from "@/lib/app-navigation-host";
 import { PluginSlotMount } from "./PluginSlotMount";
 
-beforeAll(() => LazyPluginThreadChat.preload());
+await LazyPluginThreadChat.preload();
 
 const mocks = vi.hoisted(() => ({
   threadScreenProps: [] as Array<Record<string, unknown>>,
@@ -28,6 +22,7 @@ vi.mock("@/lib/sdk", () => ({
   sdk: {
     threads: { get: vi.fn() },
     environments: { get: vi.fn() },
+    hosts: { list: vi.fn(async () => []) },
     providers: { list: vi.fn(async () => []) },
   },
   BbHttpError: class BbHttpError extends Error {
@@ -52,12 +47,19 @@ vi.mock("@/hooks/useHostDaemon", () => ({
   useHostDaemon: () => ({ isLocalDaemonHost: () => true }),
 }));
 
-vi.mock("@/views/thread-detail/ThreadScreen", () => ({
-  ThreadScreen: (props: Record<string, unknown>) => {
-    mocks.threadScreenProps.push(props);
-    return <div data-testid="thread-screen" />;
-  },
-}));
+vi.mock("@/views/thread-detail/ThreadScreen", async () => {
+  const { useThreadTimelineNavigation } =
+    await import("@/components/thread/timeline/ThreadTimelineNavigationContext");
+  return {
+    ThreadScreen: function ThreadScreen(props: Record<string, unknown>) {
+      mocks.threadScreenProps.push({
+        ...props,
+        navigation: useThreadTimelineNavigation(),
+      });
+      return <div data-testid="thread-screen" />;
+    },
+  };
+});
 
 vi.mock("@/components/thread/timeline", () => ({
   useThreadTimelineController: () => ({ timelineRows: [] }),
@@ -144,32 +146,15 @@ describe("PluginThreadChat", () => {
       tone: "sidebar",
     });
     expect(props.composer).toEqual(
-      expect.objectContaining({ contextEnvironmentId: null, permissionPolicy: "snapshot" }),
-    );
-  });
-
-  it("hands the permission picker to the user only when asked", async () => {
-    const { wrapper: Wrapper } = createQueryClientTestHarness();
-    const ThreadChat = pluginSdkAppImplementation.ThreadChat;
-    render(
-      <Wrapper>
-        <MemoryRouter>
-          <ThreadChat threadId="thr_demo" permissionPolicy="editable" />
-        </MemoryRouter>
-      </Wrapper>,
-    );
-
-    await waitFor(() =>
-      expect(screen.getByTestId("thread-screen")).toBeTruthy(),
-    );
-    expect(mocks.threadScreenProps.at(-1)!.composer).toEqual(
-      expect.objectContaining({ permissionPolicy: "editable" }),
+      expect.objectContaining({
+        contextEnvironmentId: null,
+        permissionPolicy: "snapshot",
+      }),
     );
   });
 
   it("uses the surrounding thread detail navigation for timeline links", async () => {
     const { wrapper: Wrapper } = createQueryClientTestHarness();
-    const onOpenLink = vi.fn(() => true);
     const onOpenLocalFileLink = vi.fn(() => true);
     const workspaceMentionHandler = vi.fn();
     const resolveMentionLink = vi.fn(() => workspaceMentionHandler);
@@ -179,7 +164,7 @@ describe("PluginThreadChat", () => {
         <MemoryRouter>
           <ThreadTimelineNavigationProvider
             environmentId={null}
-            onOpenLink={onOpenLink}
+            hostId={null}
             onOpenLocalFileLink={onOpenLocalFileLink}
             resolveMentionLink={resolveMentionLink}
             workspaceRootPath="/workspace"
@@ -194,9 +179,8 @@ describe("PluginThreadChat", () => {
       expect(screen.getByTestId("thread-screen")).toBeTruthy(),
     );
     const props = mocks.threadScreenProps.at(-1)!;
-    expect(props.workspaceRootPath).toBe("/workspace");
-    expect(props.timelineHost).toEqual(
-      expect.objectContaining({ onOpenLink, onOpenLocalFileLink }),
+    expect(props.navigation).toEqual(
+      expect.objectContaining({ workspaceRootPath: "/workspace" }),
     );
 
     const embeddedResolveMentionLink = props.resolveMentionLink as (resource: {
@@ -219,31 +203,94 @@ describe("PluginThreadChat", () => {
     expect(resolveMentionLink).toHaveBeenCalledWith(workspaceMention);
   });
 
-  it("maps variant timeline to a composer-less transcript", async () => {
+  it("opens file links through app navigation outside the thread detail view", async () => {
     const { wrapper: Wrapper } = createQueryClientTestHarness();
-    const ThreadChat = pluginSdkAppImplementation.ThreadChat;
+    vi.mocked(sdk.threads.get).mockResolvedValue({
+      ...THREAD_FIXTURE,
+      environmentId: "env_demo",
+    } as never);
+    vi.mocked(sdk.environments.get).mockResolvedValue({
+      id: "env_demo",
+      hostId: "host_demo",
+      path: "/workspace",
+      updatedAt: 1,
+    } as never);
+    const openFilePreview = vi.fn(() => true);
+
     render(
       <Wrapper>
         <MemoryRouter>
-          <ThreadChat threadId="thr_demo" variant="timeline" />
+          <AppNavigationHostProvider capabilities={{ openFilePreview }}>
+            <DemoPluginPage threadId="thr_demo" />
+          </AppNavigationHostProvider>
         </MemoryRouter>
       </Wrapper>,
     );
 
     await waitFor(() =>
-      expect(screen.getByTestId("thread-screen")).toBeTruthy(),
+      expect(mocks.threadScreenProps.at(-1)?.navigation).toEqual(
+        expect.objectContaining({ workspaceRootPath: "/workspace" }),
+      ),
     );
-    const props = mocks.threadScreenProps.at(-1)!;
-    expect(props.composer).toBeNull();
-    expect(props.presentation).toEqual({
-      kind: "transcript",
-      layout: "contained",
+    const timelineHost = mocks.threadScreenProps.at(-1)!.navigation as {
+      onOpenLocalFileLink: ThreadTimelineLocalFileLinkHandler;
+    };
+    const lineRange = { startLineNumber: 3, endLineNumber: 5 };
+
+    timelineHost.onOpenLocalFileLink({
+      lineRange,
+      openTargetId: null,
+      path: "/workspace/docs/erd.mmd",
     });
+    timelineHost.onOpenLocalFileLink({
+      lineRange: null,
+      openTargetId: null,
+      path: "/workspace-sibling/notes.md",
+    });
+    timelineHost.onOpenLocalFileLink({
+      lineRange: null,
+      openTargetId: "cursor",
+      path: "/workspace/src/index.ts",
+    });
+
+    expect(openFilePreview.mock.calls).toEqual([
+      [
+        {
+          target: {
+            kind: "workspace",
+            environmentId: "env_demo",
+            path: "docs/erd.mmd",
+          },
+          location: { kind: "range", startLine: 3, endLine: 5 },
+        },
+      ],
+      [
+        {
+          target: {
+            kind: "host",
+            hostId: "host_demo",
+            path: "/workspace-sibling/notes.md",
+          },
+          location: null,
+        },
+      ],
+      [
+        {
+          target: {
+            kind: "workspace",
+            environmentId: "env_demo",
+            path: "src/index.ts",
+          },
+          location: null,
+        },
+      ],
+    ]);
   });
 
-  it("forwards leadingContent and maps messageActions to consumer actions", async () => {
+  it("keeps running a retired messageActions list as instance message actions and warns once", async () => {
     const { wrapper: Wrapper } = createQueryClientTestHarness();
     const run = vi.fn();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     render(
       <Wrapper>
         <MemoryRouter>
@@ -262,46 +309,24 @@ describe("PluginThreadChat", () => {
       unknown
     >;
     expect(timelineHost.leadingContent).toBeTruthy();
-    expect(timelineHost.includePluginMessageActions).toBe(false);
-    const actions = timelineHost.consumerMessageActions as Array<
+    const actions = timelineHost.instanceMessageActions as Array<
       Record<string, unknown>
     >;
     expect(actions).toHaveLength(1);
     expect(actions[0]).toEqual(
       expect.objectContaining({
-        id: "send-to-main",
-        pluginId: null,
+        id: "thread-chat/send-to-main",
+        pluginId: "demo",
         icon: "ArrowTurnBackward",
-        label: "Send to main thread",
-        roles: ["assistant"],
-        run,
+        title: "Send to main thread",
+        experimental_placement: "inline",
       }),
     );
-  });
-
-  it("maps variant full to the page measure and forwards focus requests", async () => {
-    const { wrapper: Wrapper } = createQueryClientTestHarness();
-    const ThreadChat = pluginSdkAppImplementation.ThreadChat;
-    render(
-      <Wrapper>
-        <MemoryRouter>
-          <ThreadChat threadId="thr_demo" layout="document" focusRequest={3} />
-        </MemoryRouter>
-      </Wrapper>,
+    const retiredWarnings = warn.mock.calls.filter(([message]) =>
+      String(message).includes('ThreadChat "messageActions" is retired'),
     );
-
-    await waitFor(() =>
-      expect(screen.getByTestId("thread-screen")).toBeTruthy(),
-    );
-    const props = mocks.threadScreenProps.at(-1)!;
-    expect(props.presentation).toEqual({
-      kind: "panel",
-      layout: "document",
-      measure: "page",
-      tone: "background",
-    });
-    expect(props.composer).toEqual(
-      expect.objectContaining({ focusRequest: 3 }),
-    );
+    expect(retiredWarnings).toHaveLength(1);
+    expect(String(retiredWarnings[0]![0])).toContain("[plugin:demo]");
+    warn.mockRestore();
   });
 });

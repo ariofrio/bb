@@ -1,3 +1,4 @@
+import { experimental_BbHttpError } from "@get-bb/plugin-sdk";
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -114,22 +115,6 @@ const connected = (overrides: Partial<ConnectStatus> = {}) =>
   });
 
 describe("connect settings section", () => {
-  it("asks to sign in to the bb account and names the local Cloud host", async () => {
-    const dashboardUrl = "http://bb.localhost:42745/dashboard";
-    const slot = renderSlot(
-      app.settingsSections[0]!,
-      {},
-      {
-        openUrl: () => true,
-        rpc: { status: () => status({ dashboardUrl }) },
-      },
-    );
-
-    await slot.findByRole("button", { name: "Sign in to your bb account" });
-    slot.getByText("you.bb.localhost:42745");
-    slot.getByText(/Only your bb\.localhost:42745 account can open this bb/);
-  });
-
   it("signs in through bb account, shows the code, and waits for approval", async () => {
     let polls = 0;
     const account = fakeAccountSdk({
@@ -164,11 +149,20 @@ describe("connect settings section", () => {
       method: "login.start",
       input: { baseUrl: null },
     });
+    expect(
+      slot.navigateCalls.filter((call) => call.method === "openUrl"),
+    ).toEqual([]);
+    slot.getByText("Confirm this code on getbb.app:");
+    expect(slot.getByLabelText("Sign-in code").textContent).toBe("K7QP-2M4X");
     const link = slot.getByRole("link", {
       name: /Open getbb\.app/,
     }) as HTMLAnchorElement;
     expect(link.href).toBe("https://getbb.app/link?code=K7QP-2M4X");
     expect(link.target).toBe("_blank");
+    slot.getByRole("button", { name: "Cancel" });
+    slot.getByText(
+      "Waiting for you to approve it. You can approve from any device.",
+    );
 
     await act(async () => vi.advanceTimersByTimeAsync(1_999));
     expect(polls).toBe(0);
@@ -186,8 +180,11 @@ describe("connect settings section", () => {
     const account = fakeAccountSdk({
       "login.start": () => pendingLogin(),
       "login.poll": () => {
-        throw Object.assign(new Error("HTTP 503: tunnel offline"), {
+        throw new experimental_BbHttpError({
           status: 503,
+          code: null,
+          message: "tunnel offline",
+          body: null,
         });
       },
     });
@@ -216,25 +213,6 @@ describe("connect settings section", () => {
     expect(polls()).toBe(1);
     await act(async () => vi.advanceTimersByTimeAsync(1));
     expect(polls()).toBe(2);
-  });
-
-  it("explains when the bb account plugin is off", async () => {
-    const account = fakeAccountSdk({
-      "login.start": () => {
-        throw Object.assign(new Error("HTTP 503: not running"), {
-          status: 503,
-        });
-      },
-    });
-    const slot = renderSlot(
-      app.settingsSections[0]!,
-      {},
-      { sdk: account.sdk, rpc: { status: () => status() } },
-    );
-    fireEvent.click(
-      await slot.findByRole("button", { name: "Sign in to your bb account" }),
-    );
-    await slot.findByText(/The bb account plugin is off/);
   });
 
   it("auto-submits a normalized 4-4 pairing code through bb account and applies live paired status", async () => {
@@ -291,85 +269,6 @@ describe("connect settings section", () => {
         .disabled,
     ).toBe(true);
     expect(account.calls).toEqual([]);
-  });
-
-  it("maps a typed pair error code to human copy, never wire text", async () => {
-    const account = fakeAccountSdk({
-      redeemCode: () => {
-        throw new Error("HTTP 500: expired_code");
-      },
-    });
-    const slot = renderSlot(
-      app.settingsSections[0]!,
-      {},
-      { sdk: account.sdk, rpc: { status: () => status() } },
-    );
-
-    fireEvent.click(
-      await slot.findByRole("button", { name: "Have a pairing code?" }),
-    );
-    fireEvent.change(slot.getByLabelText("Pairing code"), {
-      target: { value: "K7QP-2M4X" },
-    });
-
-    await slot.findByText(/That code has expired\./);
-    slot.getByRole("link", { name: "Get a new code" });
-    expect(slot.queryByText(/expired_code/)).toBeNull();
-  });
-
-  it("explains a saved pairing whose account hasn't loaded instead of calling the code invalid", async () => {
-    const account = fakeAccountSdk({
-      redeemCode: () => {
-        throw new Error("HTTP 500: profile_unavailable");
-      },
-    });
-    const slot = renderSlot(
-      app.settingsSections[0]!,
-      {},
-      { sdk: account.sdk, rpc: { status: () => status() } },
-    );
-
-    fireEvent.click(
-      await slot.findByRole("button", { name: "Have a pairing code?" }),
-    );
-    fireEvent.change(slot.getByLabelText("Pairing code"), {
-      target: { value: "K7QP-2M4X" },
-    });
-
-    await slot.findByText(/hasn't returned your account yet/);
-    expect(slot.queryByText(/invalid or has expired/)).toBeNull();
-    expect(slot.queryByText(/profile_unavailable/)).toBeNull();
-  });
-
-  it("shows a remote-viewer count on the connected status line", async () => {
-    const slot = renderSlot(
-      app.settingsSections[0]!,
-      {},
-      { rpc: { status: () => connected({ remoteClients: 2 }) } },
-    );
-    await slot.findByText("Connected");
-    await slot.findByText(/2 viewing remotely/);
-  });
-
-  it("reconnecting shows the amber state with the human transport error", async () => {
-    const slot = renderSlot(
-      app.settingsSections[0]!,
-      {},
-      {
-        rpc: {
-          status: () =>
-            connected({
-              state: "reconnecting",
-              lastError: "can't reach getbb.app — connection refused",
-              nextRetryAt: null,
-            }),
-        },
-      },
-    );
-    await slot.findByText("Reconnecting…");
-    await slot.findByText(/can't reach getbb.app — connection refused/);
-    await slot.findByText(/Local access is unaffected/);
-    expect(slot.queryByRole("button", { name: "Open" })).toBeNull();
   });
 
   it("groups shares by host and degrades an unreachable host's group", async () => {
@@ -537,108 +436,6 @@ describe("connect settings section", () => {
     await slot.findByText("Could not save shared ports");
   });
 
-  it("exposes a port through the disclosure form and surfaces errors", async () => {
-    const slot = renderSlot(
-      app.settingsSections[0]!,
-      {},
-      {
-        rpc: {
-          status: () => connected({ shares: [] }),
-          expose: () => {
-            throw new Error("this bb is not connected to getbb.app");
-          },
-        },
-      },
-    );
-
-    await slot.findByText("Shared ports");
-    expect(slot.queryByLabelText("Port to share")).toBeNull();
-    fireEvent.click(slot.getByRole("button", { name: "Expose a port" }));
-
-    fireEvent.change(slot.getByLabelText("Port to share"), {
-      target: { value: "8080" },
-    });
-    fireEvent.click(slot.getByRole("button", { name: "Expose" }));
-
-    await waitFor(() =>
-      expect(slot.rpcCalls).toContainEqual({
-        method: "expose",
-        input: { port: 8080 },
-      }),
-    );
-    await slot.findByText(/this bb is not connected to getbb.app/);
-  });
-
-  it("only offers phone pairing while bb connect is connected", async () => {
-    const slot = renderSlot(
-      app.settingsSections[1]!,
-      {},
-      {
-        rpc: { status: () => status() },
-      },
-    );
-    await waitFor(() =>
-      expect(slot.rpcCalls).toContainEqual({ method: "status", input: null }),
-    );
-    expect(
-      slot.queryByRole("button", { name: "Add mobile device" }),
-    ).toBeNull();
-    await slot.emitRealtime(CONNECT_REALTIME_CHANNEL, connected());
-    await slot.findByRole("button", { name: "Add mobile device" });
-    await slot.emitRealtime(CONNECT_REALTIME_CHANNEL, {
-      ...connected(),
-      enabled: false,
-    });
-    expect(
-      slot.queryByRole("button", { name: "Add mobile device" }),
-    ).toBeNull();
-    await slot.emitRealtime(CONNECT_REALTIME_CHANNEL, {
-      ...connected(),
-      state: "reconnecting",
-    });
-    expect(
-      slot.queryByRole("button", { name: "Add mobile device" }),
-    ).toBeNull();
-  });
-
-  it("add mobile device mints a machine code and shows the QR payload, the code, and a countdown", async () => {
-    const expiresAt = Date.now() + 600_000;
-    const slot = renderSlot(
-      app.settingsSections[1]!,
-      {},
-      {
-        rpc: {
-          status: () => connected(),
-          createMachineCode: () => ({
-            code: "K7QP-2M4X",
-            expiresAt,
-            serverUrl: "https://workstation.getbb.app",
-          }),
-        },
-      },
-    );
-
-    await slot.findByRole("button", { name: "Add mobile device" });
-    expect(slot.queryByText("K7QP-2M4X")).toBeNull();
-    fireEvent.click(
-      await slot.findByRole("button", { name: "Add mobile device" }),
-    );
-
-    await waitFor(() =>
-      expect(slot.rpcCalls).toContainEqual({
-        method: "createMachineCode",
-        input: null,
-      }),
-    );
-    await slot.findByText("K7QP-2M4X");
-    slot.getByRole("button", { name: "Copy pairing code" });
-    slot.getByText(/Code expires in 9:5\d/);
-    const qr = (await slot.findByRole("img", {
-      name: "QR code to pair the bb mobile app",
-    })) as HTMLImageElement;
-    expect(qr.src.startsWith("data:image/png")).toBe(true);
-  });
-
   it("an expired mobile pairing code offers a fresh one", async () => {
     let minted = 0;
     const slot = renderSlot(
@@ -682,78 +479,37 @@ describe("connect settings section", () => {
     slot.getByText(/Code expires in/);
   });
 
-  it("explains the account machine limit with a dashboard link", async () => {
-    const slot = renderSlot(
-      app.settingsSections[1]!,
-      {},
-      {
-        rpc: {
-          status: () => connected(),
-          createMachineCode: () => {
-            throw new Error("machine_limit");
-          },
-        },
-      },
-    );
-
-    await slot.findByRole("button", { name: "Add mobile device" });
-    fireEvent.click(
-      await slot.findByRole("button", { name: "Add mobile device" }),
-    );
-
-    await slot.findByText(/reached its machine limit/);
-    const link = slot.getByRole("link", {
-      name: "Revoke a device you no longer use",
-    }) as HTMLAnchorElement;
-    expect(link.href).toBe("https://getbb.app/dashboard");
-    expect(slot.queryByText("machine_limit")).toBeNull();
-    slot.getByRole("button", { name: "Add mobile device" });
-  });
-
-  it("turn off confirms, keeps the account, and shows the off card with a receipt", async () => {
-    let currentStatus = connected();
+  it("starts sign-in again when a failed sign-in is retried", async () => {
+    const account = fakeAccountSdk({
+      "login.start": () => pendingLogin(),
+      "login.poll": () => ({
+        login: pendingLogin("denied"),
+        status: signedInAccount,
+      }),
+    });
     const slot = renderSlot(
       app.settingsSections[0]!,
       {},
       {
-        rpc: {
-          status: () => currentStatus,
-          setRemoteAccess: (input: unknown) => {
-            const enabled = (input as { enabled: boolean }).enabled;
-            currentStatus = connected({
-              enabled,
-              state: enabled ? "reconnecting" : "disconnected",
-            });
-            return currentStatus;
-          },
-        },
+        openUrl: () => true,
+        sdk: account.sdk,
+        rpc: { status: () => status() },
       },
     );
+    const loginStarts = () =>
+      account.calls.filter((call) => call.method === "login.start").length;
 
-    await slot.findByText("Connected");
-    fireEvent.click(slot.getByRole("button", { name: "Turn off" }));
-
-    await slot.findByText("Turn off remote access?");
-    await slot.findByText(/stays signed in to your bb account/);
-    fireEvent.click(slot.getAllByRole("button", { name: "Turn off" }).at(-1)!);
-
-    await waitFor(() =>
-      expect(slot.rpcCalls).toContainEqual({
-        method: "setRemoteAccess",
-        input: { enabled: false },
-      }),
+    fireEvent.click(
+      await slot.findByRole("button", { name: "Sign in to your bb account" }),
     );
-    await slot.emitRealtime(CONNECT_REALTIME_CHANNEL, currentStatus);
-
-    await slot.findByText("Remote access is off");
-    await slot.findByText("Remote access turned off");
-    fireEvent.click(slot.getByRole("button", { name: "Turn on" }));
-    await waitFor(() =>
-      expect(slot.rpcCalls).toContainEqual({
-        method: "setRemoteAccess",
-        input: { enabled: true },
-      }),
+    const retry = await slot.findByRole(
+      "button",
+      { name: "Try again" },
+      { timeout: 4_000 },
     );
+    expect(loginStarts()).toBe(1);
+    fireEvent.click(retry);
+    await waitFor(() => expect(loginStarts()).toBe(2));
   });
 });
 
@@ -841,5 +597,463 @@ describe("Connect settings realtime recovery", () => {
 
     expect(slot.queryByText(/Failed to load/)).toBeNull();
     expect(slot.getByText("Connected")).toBeTruthy();
+  });
+});
+
+describe("connect setup guide section", () => {
+  const section = () => app.setupGuideSections[0]!;
+  const readySetupButton = async (slot: ReturnType<typeof renderSlot>) => {
+    const button = await slot.findByRole("button", { name: "Set up" });
+    await waitFor(() => expect(button).toHaveProperty("disabled", false));
+    return button;
+  };
+  const openPairingStep = async (slot: {
+    findByRole: (
+      role: string,
+      options: { name: string },
+    ) => Promise<HTMLElement>;
+  }) =>
+    fireEvent.click(
+      await slot.findByRole("button", { name: "I have the app" }),
+    );
+
+  it("allows retry after the initial status request fails", async () => {
+    const loadStatus = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("connection unavailable"))
+      .mockResolvedValue(status());
+    const slot = renderSlot(
+      section(),
+      { onPhone: false, onSetupStarted: () => {}, onSetupFailed: () => {} },
+      { rpc: { status: loadStatus } },
+    );
+
+    await slot.findByText(/Couldn't load bb connect: connection unavailable/);
+    const retry = slot.getByRole("button", { name: "Set up" });
+    expect(retry).toHaveProperty("disabled", false);
+    fireEvent.click(retry);
+    await waitFor(() => {
+      expect(loadStatus).toHaveBeenCalledTimes(2);
+      expect(slot.queryByText(/Couldn't load bb connect/)).toBeNull();
+    });
+    expect(retry).toHaveProperty("disabled", false);
+  });
+
+  it("pairs with a code while sign-in is pending, cancels that sign-in, and shows bb connect is on", async () => {
+    const onSetupStarted = vi.fn();
+    const account = fakeAccountSdk({
+      "login.start": () => pendingLogin(),
+      "login.poll": () => ({ login: pendingLogin(), status: signedInAccount }),
+      "login.cancel": () => ({
+        login: pendingLogin("cancelled", "Sign-in was cancelled."),
+      }),
+      redeemCode: () => signedInAccount,
+    });
+    let currentStatus = status();
+    const slot = renderSlot(
+      section(),
+      { onPhone: false, onSetupStarted, onSetupFailed: () => {} },
+      {
+        openUrl: () => true,
+        sdk: account.sdk,
+        rpc: { status: () => currentStatus },
+      },
+    );
+
+    fireEvent.click(await readySetupButton(slot));
+    const toggle = await slot.findByRole("button", {
+      name: "Have a pairing code?",
+    });
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    currentStatus = connected();
+    fireEvent.change(slot.getByLabelText("Pairing code"), {
+      target: { value: "k7qp-2m4x" },
+    });
+
+    await waitFor(() =>
+      expect(account.calls).toContainEqual({
+        pluginId: "bb-account",
+        method: "redeemCode",
+        input: { code: "K7QP-2M4X", baseUrl: null },
+      }),
+    );
+    expect(onSetupStarted).toHaveBeenCalledTimes(2);
+    await slot.findByText("bb connect is on");
+    expect(account.calls).toContainEqual({
+      pluginId: "bb-account",
+      method: "login.cancel",
+      input: { loginId: "login-1" },
+    });
+    expect(
+      slot.queryByRole("button", { name: "Have a pairing code?" }),
+    ).toBeNull();
+  });
+
+  it("turns bb connect on after pairing with a code when it was off, without showing Set up in between", async () => {
+    const account = fakeAccountSdk({
+      "login.start": () => pendingLogin(),
+      "login.poll": () => ({ login: pendingLogin(), status: signedInAccount }),
+      "login.cancel": () => ({
+        login: pendingLogin("cancelled", "Sign-in was cancelled."),
+      }),
+      redeemCode: () => signedInAccount,
+    });
+    let statusAfterPairing: ((value: ConnectStatus) => void) | null = null;
+    let currentStatus: () => ConnectStatus | Promise<ConnectStatus> = () =>
+      status();
+    const slot = renderSlot(
+      section(),
+      { onPhone: false, onSetupStarted: () => {}, onSetupFailed: () => {} },
+      {
+        openUrl: () => true,
+        sdk: account.sdk,
+        rpc: {
+          status: () => currentStatus(),
+          setRemoteAccess: (input: unknown) => {
+            expect(input).toEqual({ enabled: true });
+            currentStatus = () => connected();
+            return connected();
+          },
+        },
+      },
+    );
+
+    fireEvent.click(await readySetupButton(slot));
+    fireEvent.click(
+      await slot.findByRole("button", { name: "Have a pairing code?" }),
+    );
+    currentStatus = () =>
+      new Promise<ConnectStatus>((resolve) => {
+        statusAfterPairing = resolve;
+      });
+    fireEvent.change(slot.getByLabelText("Pairing code"), {
+      target: { value: "k7qp-2m4x" },
+    });
+
+    await slot.findByText("Signed in. Turning on bb connect…");
+    expect(slot.queryByRole("button", { name: "Set up" })).toBeNull();
+    expect(slot.queryByText(/Finish signing in on/u)).toBeNull();
+    expect(slot.queryByText(/cancelled/u)).toBeNull();
+    expect(
+      slot.queryByRole("button", { name: "Have a pairing code?" }),
+    ).toBeNull();
+
+    await waitFor(() => expect(statusAfterPairing).not.toBeNull());
+    await act(async () => {
+      statusAfterPairing?.(status({ paired: true, enabled: false }));
+    });
+    await slot.findByText("bb connect is on");
+    expect(
+      slot.rpcCalls.filter((call) => call.method === "setRemoteAccess"),
+    ).toHaveLength(1);
+    expect(slot.queryByRole("button", { name: "Set up" })).toBeNull();
+  });
+
+  it("reports a rejected pairing code as a pairing failure and keeps the pending sign-in", async () => {
+    const onSetupStarted = vi.fn();
+    const onSetupFailed = vi.fn();
+    const account = fakeAccountSdk({
+      "login.start": () => pendingLogin(),
+      "login.poll": () => ({ login: pendingLogin(), status: signedInAccount }),
+      redeemCode: () => {
+        throw new Error("HTTP 500: expired_code");
+      },
+    });
+    const slot = renderSlot(
+      section(),
+      { onPhone: false, onSetupStarted, onSetupFailed },
+      {
+        openUrl: () => true,
+        sdk: account.sdk,
+        rpc: { status: () => status() },
+      },
+    );
+
+    fireEvent.click(await readySetupButton(slot));
+    fireEvent.click(
+      await slot.findByRole("button", { name: "Have a pairing code?" }),
+    );
+    fireEvent.change(slot.getByLabelText("Pairing code"), {
+      target: { value: "k7qp-2m4x" },
+    });
+
+    await waitFor(() =>
+      expect(onSetupFailed).toHaveBeenCalledExactlyOnceWith(
+        "pairing",
+        "expired_code",
+      ),
+    );
+    expect(onSetupStarted).toHaveBeenCalledTimes(2);
+    await slot.findByText(/That code has expired\./u);
+    slot.getByText(/Finish signing in on/u);
+    expect(
+      slot.getByLabelText("Pairing code").getAttribute("aria-invalid"),
+    ).toBe("true");
+    expect(account.calls.map((call) => call.method)).not.toContain(
+      "login.cancel",
+    );
+  });
+
+  it("turns bb connect on after signing in when it was turned off before", async () => {
+    let signedIn = false;
+    let currentStatus = status({ paired: false, enabled: false });
+    const account = fakeAccountSdk({
+      "login.start": () => pendingLogin(),
+      "login.poll": () => {
+        signedIn = true;
+        currentStatus = status({ paired: true, enabled: false });
+        return { login: pendingLogin("signed-in"), status: signedInAccount };
+      },
+    });
+    const slot = renderSlot(
+      section(),
+      { onPhone: false, onSetupStarted: () => {}, onSetupFailed: () => {} },
+      {
+        openUrl: () => true,
+        sdk: account.sdk,
+        rpc: {
+          status: () => currentStatus,
+          setRemoteAccess: (input: unknown) => {
+            expect(signedIn).toBe(true);
+            expect(input).toEqual({ enabled: true });
+            currentStatus = connected();
+            return currentStatus;
+          },
+        },
+      },
+    );
+
+    const setUp = await readySetupButton(slot);
+    await waitFor(() =>
+      expect(slot.rpcCalls.map((call) => call.method)).toContain("status"),
+    );
+    await act(async () => {});
+    vi.useFakeTimers();
+    await act(async () => fireEvent.click(setUp));
+    await act(async () => vi.advanceTimersByTimeAsync(2_000));
+    await act(async () => vi.advanceTimersByTimeAsync(100));
+    expect(slot.getByText("bb connect is on")).toBeTruthy();
+    expect(
+      slot.rpcCalls.filter((call) => call.method === "setRemoteAccess"),
+    ).toHaveLength(1);
+  });
+
+  it("shows why bb connect couldn't turn on after signing in", async () => {
+    const onSetupFailed = vi.fn();
+    let currentStatus = status({ paired: false, enabled: false });
+    const account = fakeAccountSdk({
+      "login.start": () => pendingLogin(),
+      "login.poll": () => {
+        currentStatus = status({ paired: true, enabled: false });
+        return { login: pendingLogin("signed-in"), status: signedInAccount };
+      },
+    });
+    const slot = renderSlot(
+      section(),
+      { onPhone: false, onSetupStarted: () => {}, onSetupFailed },
+      {
+        openUrl: () => true,
+        sdk: account.sdk,
+        rpc: {
+          status: () => currentStatus,
+          setRemoteAccess: () => {
+            throw new Error("Remote access is unavailable right now.");
+          },
+        },
+      },
+    );
+
+    const setUp = await readySetupButton(slot);
+    await waitFor(() =>
+      expect(slot.rpcCalls.map((call) => call.method)).toContain("status"),
+    );
+    await act(async () => {});
+    vi.useFakeTimers();
+    await act(async () => fireEvent.click(setUp));
+    await act(async () => vi.advanceTimersByTimeAsync(2_000));
+    await act(async () => vi.advanceTimersByTimeAsync(100));
+    expect(
+      slot.getByText(/Remote access is unavailable right now/u),
+    ).toBeTruthy();
+    expect(slot.queryByText(/Turning on bb connect/u)).toBeNull();
+    slot.getByRole("button", { name: "Set up" });
+    expect(onSetupFailed).toHaveBeenCalledExactlyOnceWith("turn_on");
+  });
+
+  it("reports a sign-in that could not start or was denied as a sign-in failure", async () => {
+    const onSetupFailed = vi.fn();
+    let resolveStatus: (value: ConnectStatus) => void = () => {};
+    const initialStatus = new Promise<ConnectStatus>((resolve) => {
+      resolveStatus = resolve;
+    });
+    let startFails = true;
+    const account = fakeAccountSdk({
+      "login.start": () => {
+        if (startFails) throw new Error("HTTP 500: profile_unavailable");
+        return pendingLogin();
+      },
+      "login.poll": () => ({
+        login: pendingLogin("denied"),
+        status: signedInAccount,
+      }),
+    });
+    const slot = renderSlot(
+      section(),
+      { onPhone: false, onSetupStarted: () => {}, onSetupFailed },
+      {
+        openUrl: () => true,
+        sdk: account.sdk,
+        rpc: { status: () => initialStatus },
+      },
+    );
+
+    await act(async () => resolveStatus(status()));
+    vi.useFakeTimers();
+    await act(async () =>
+      fireEvent.click(slot.getByRole("button", { name: "Set up" })),
+    );
+    expect(onSetupFailed).toHaveBeenCalledExactlyOnceWith("sign_in", "other");
+    startFails = false;
+    await act(async () =>
+      fireEvent.click(slot.getByRole("button", { name: "Set up" })),
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(2_000));
+    expect(onSetupFailed).toHaveBeenCalledTimes(2);
+    expect(onSetupFailed).toHaveBeenLastCalledWith("sign_in", "denied");
+  });
+
+  it("turns remote access back on when this bb is already signed in", async () => {
+    let currentStatus = status({ paired: true, enabled: false });
+    const slot = renderSlot(
+      section(),
+      { onPhone: false, onSetupStarted: () => {}, onSetupFailed: () => {} },
+      {
+        rpc: {
+          status: () => currentStatus,
+          setRemoteAccess: (input: unknown) => {
+            currentStatus = connected();
+            expect(input).toEqual({ enabled: true });
+            return currentStatus;
+          },
+        },
+      },
+    );
+
+    const setUp = await readySetupButton(slot);
+    await waitFor(() =>
+      expect(slot.rpcCalls.map((call) => call.method)).toContain("status"),
+    );
+    await act(async () => {});
+    fireEvent.click(setUp);
+    await slot.findByText("bb connect is on");
+    slot.getByText("https://workstation.getbb.app");
+  });
+
+  it("starts on the install step with no QR, pairs on the next step, then shows only Phone paired", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let consumed = false;
+    const slot = renderSlot(
+      section(),
+      { onPhone: false, onSetupStarted: () => {}, onSetupFailed: () => {} },
+      {
+        rpc: {
+          status: () => connected(),
+          createMachineCode: () => ({
+            code: "PAIR-CODE",
+            expiresAt: Date.now() + 600_000,
+            serverUrl: "https://workstation.getbb.app",
+          }),
+          lookupMachineCode: () => ({
+            consumed,
+            machineId: consumed ? "machine-1" : null,
+          }),
+        },
+      },
+    );
+
+    await slot.findByText("Install the bb app on your phone:");
+    expect(slot.queryByText("Open the bb app and scan this code:")).toBeNull();
+    expect(slot.queryByRole("img")).toBeNull();
+    expect(slot.queryByRole("button", { name: "Set up" })).toBeNull();
+    expect(slot.rpcCalls.map((call) => call.method)).not.toContain(
+      "createMachineCode",
+    );
+    await openPairingStep(slot);
+    await slot.findByText("PAIR-CODE");
+    slot.getByText("Open the bb app and scan this code:");
+    expect(slot.queryByText("Install the bb app on your phone:")).toBeNull();
+    await slot.findByRole("img", { name: "QR code to pair the bb mobile app" });
+
+    await act(async () => vi.advanceTimersByTimeAsync(3_000));
+    expect(slot.rpcCalls).toContainEqual({
+      method: "lookupMachineCode",
+      input: { code: "PAIR-CODE" },
+    });
+    expect(slot.getByText("PAIR-CODE")).toBeTruthy();
+
+    consumed = true;
+    await act(async () => vi.advanceTimersByTimeAsync(3_000));
+    expect(slot.getByText("Phone paired")).toBeTruthy();
+    expect(slot.queryByText("PAIR-CODE")).toBeNull();
+    expect(slot.queryByText("Install the bb app on your phone:")).toBeNull();
+    expect(slot.queryByText("Open the bb app and scan this code:")).toBeNull();
+  });
+
+  it("re-mints the pairing code before it expires", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let minted = 0;
+    const slot = renderSlot(
+      section(),
+      { onPhone: false, onSetupStarted: () => {}, onSetupFailed: () => {} },
+      {
+        rpc: {
+          status: () => connected(),
+          createMachineCode: () => {
+            minted += 1;
+            return {
+              code: minted === 1 ? "AAAA-1111" : "BBBB-2222",
+              expiresAt: Date.now() + 60_000,
+              serverUrl: "https://workstation.getbb.app",
+            };
+          },
+          lookupMachineCode: () => ({ consumed: false, machineId: null }),
+        },
+      },
+    );
+
+    await openPairingStep(slot);
+    await slot.findByText("AAAA-1111");
+    await act(async () => vi.advanceTimersByTimeAsync(46_000));
+    expect(slot.getByText("BBBB-2222")).toBeTruthy();
+    expect(slot.queryByText(/expire/i)).toBeNull();
+  });
+
+  it("waits between re-mints when the host's clock says the code already expired", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let minted = 0;
+    const slot = renderSlot(
+      section(),
+      { onPhone: false, onSetupStarted: () => {}, onSetupFailed: () => {} },
+      {
+        rpc: {
+          status: () => connected(),
+          createMachineCode: () => {
+            minted += 1;
+            return {
+              code: `CODE-000${minted}`,
+              expiresAt: Date.now() - 60_000,
+              serverUrl: "https://workstation.getbb.app",
+            };
+          },
+          lookupMachineCode: () => ({ consumed: false, machineId: null }),
+        },
+      },
+    );
+
+    await openPairingStep(slot);
+    await slot.findByText("CODE-0001");
+    await act(async () => vi.advanceTimersByTimeAsync(5_000));
+    expect(minted).toBe(1);
   });
 });

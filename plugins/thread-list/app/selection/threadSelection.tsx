@@ -4,15 +4,15 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
-  useRef,
   useState,
   useSyncExternalStore,
   type ReactNode,
 } from "react";
-import { experimental_useExperiment } from "@get-bb/plugin-sdk/app";
+import type { SidebarThread } from "../model/sidebar-thread.js";
 import { useSidebarData } from "../model/use-sidebar-data.js";
-import { SIDEBAR_CONTENT_SELECTOR } from "../ui/sidebar.js";
+import { useSidebarScrollArea } from "../ui/sidebar.js";
 import { SIDEBAR_WINDOWED_NAV_ATTRIBUTE } from "../list/sidebarThreadShortcuts.js";
+import { isNonImeKey } from "@/lib/ime-keyboard";
 
 const NO_THREAD_IDS: readonly string[] = [];
 
@@ -20,8 +20,6 @@ const THREAD_ROW_TARGET_SELECTOR = "a[data-sidebar-thread-id]";
 
 const SELECTION_KEEPING_SELECTOR =
   '[data-sidebar-rename-row], [data-radix-popper-content-wrapper], [role="menu"]';
-
-export const SIDEBAR_MULTI_SELECT_EXPERIMENT = "sidebarMultiSelect";
 
 export interface ThreadSelectionModifiers {
   metaKey: boolean;
@@ -34,7 +32,9 @@ export class ThreadSelectionStore {
   private selectedSet: ReadonlySet<string> = new Set();
   private anchor: string | null = null;
   private activeThreadId: string | null = null;
-  private enabled = true;
+  private scrollElement: HTMLElement | null = null;
+  private listedThreadsById: ReadonlyMap<string, SidebarThread> = new Map();
+  private selectionThreads: readonly SidebarThread[] | null = null;
   private readonly listeners = new Set<() => void>();
 
   subscribe = (listener: () => void): (() => void) => {
@@ -46,6 +46,29 @@ export class ThreadSelectionStore {
 
   getSelected = (): readonly string[] => this.selected;
 
+  getSelectionThreads = (): readonly SidebarThread[] => {
+    this.selectionThreads ??= this.selected.flatMap((threadId) => {
+      const thread = this.listedThreadsById.get(threadId);
+      return thread === undefined ? [] : [thread];
+    });
+    return this.selectionThreads;
+  };
+
+  setListedThreads(threadsById: ReadonlyMap<string, SidebarThread>): void {
+    if (threadsById === this.listedThreadsById) return;
+    this.listedThreadsById = threadsById;
+    const removed = new Set(
+      this.selected.filter((threadId) => !threadsById.has(threadId)),
+    );
+    if (removed.size > 0) {
+      this.remove(removed);
+      return;
+    }
+    if (this.selected.length === 0) return;
+    this.selectionThreads = null;
+    for (const listener of this.listeners) listener();
+  }
+
   isSelected(threadId: string): boolean {
     return this.selectedSet.has(threadId);
   }
@@ -54,9 +77,8 @@ export class ThreadSelectionStore {
     this.activeThreadId = threadId;
   }
 
-  setEnabled(enabled: boolean): void {
-    this.enabled = enabled;
-    if (!enabled) this.clear();
+  setScrollElement(element: HTMLElement | null): void {
+    this.scrollElement = element;
   }
 
   clear(): void {
@@ -91,13 +113,12 @@ export class ThreadSelectionStore {
     modifiers: ThreadSelectionModifiers,
     origin: Element,
   ): boolean {
-    if (!this.enabled) return false;
     if (!modifiers.shiftKey) {
       this.anchor = threadId;
       if (this.selected.length > 0) this.replace(NO_THREAD_IDS);
       return false;
     }
-    const order = collectVisibleThreadIds(origin);
+    const order = collectVisibleThreadIds(origin, this.scrollElement);
     if (!modifiers.metaKey && !modifiers.ctrlKey) {
       const anchor = this.anchor ?? this.activeThreadId ?? threadId;
       const from = order.indexOf(anchor);
@@ -135,6 +156,7 @@ export class ThreadSelectionStore {
     }
     this.selected = next;
     this.selectedSet = new Set(next);
+    this.selectionThreads = null;
     for (const listener of this.listeners) listener();
   }
 }
@@ -151,12 +173,12 @@ function sortByOrder(
   );
 }
 
-export function collectVisibleThreadIds(origin: Element): string[] {
+export function collectVisibleThreadIds(
+  origin: Element,
+  scrollElement: HTMLElement | null,
+): string[] {
   const overflow = origin.closest("[data-sidebar-overflow='true']");
-  const root =
-    overflow ??
-    origin.closest(SIDEBAR_CONTENT_SELECTOR) ??
-    origin.ownerDocument;
+  const root = overflow ?? scrollElement ?? origin.ownerDocument;
   const elements = root.querySelectorAll<HTMLElement>(
     `${THREAD_ROW_TARGET_SELECTOR}, [${SIDEBAR_WINDOWED_NAV_ATTRIBUTE}]`,
   );
@@ -200,32 +222,28 @@ export function ThreadSelectionProvider({
   children: ReactNode;
 }) {
   const [store] = useState(() => new ThreadSelectionStore());
-  const enabled = experimental_useExperiment(SIDEBAR_MULTI_SELECT_EXPERIMENT);
   useLayoutEffect(() => {
     store.setActiveThreadId(activeThreadId);
   }, [activeThreadId, store]);
+  const scrollArea = useSidebarScrollArea();
+  const scrollElement =
+    scrollArea.kind === "sidebar" ? scrollArea.element : null;
   useLayoutEffect(() => {
-    store.setEnabled(enabled);
-  }, [enabled, store]);
+    store.setScrollElement(scrollElement);
+  }, [scrollElement, store]);
   const { projects } = useSidebarData();
-  const listedThreadIds = useMemo(
+  const listedThreadsById = useMemo(
     () =>
-      new Set(
+      new Map(
         projects.flatMap((project) =>
-          project.threads.map((thread) => thread.id),
+          project.threads.map((thread) => [thread.id, thread] as const),
         ),
       ),
     [projects],
   );
-  const previousListedThreadIds = useRef(listedThreadIds);
   useLayoutEffect(() => {
-    const previous = previousListedThreadIds.current;
-    previousListedThreadIds.current = listedThreadIds;
-    const removed = new Set(
-      [...previous].filter((threadId) => !listedThreadIds.has(threadId)),
-    );
-    if (removed.size > 0) store.remove(removed);
-  }, [listedThreadIds, store]);
+    store.setListedThreads(listedThreadsById);
+  }, [listedThreadsById, store]);
   const hasSelection = useSyncExternalStore(
     store.subscribe,
     () => store.getSelected().length > 0,
@@ -233,7 +251,11 @@ export function ThreadSelectionProvider({
   useEffect(() => {
     if (!hasSelection) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || !event.isTrusted || event.defaultPrevented)
+      if (
+        !isNonImeKey(event, "Escape") ||
+        !event.isTrusted ||
+        event.defaultPrevented
+      )
         return;
       store.clear();
       store.restoreActiveThreadFocus();

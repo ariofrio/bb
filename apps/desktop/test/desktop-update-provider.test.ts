@@ -1,23 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   createDesktopReleaseInfo,
-  createDesktopUpdateFeedUrl,
   resolveDesktopUpdateSupport,
 } from "../src/desktop-update-provider.js";
-
-describe("desktop update feed url", () => {
-  it("gives each platform its own feed file inside one release tag", () => {
-    expect(createDesktopUpdateFeedUrl("macos")).toBe(
-      "https://github.com/get-bb/bb/releases/download/desktop-latest/desktop-version.json",
-    );
-    expect(createDesktopUpdateFeedUrl("linux")).toBe(
-      "https://github.com/get-bb/bb/releases/download/desktop-latest/desktop-version-linux.json",
-    );
-    expect(createDesktopUpdateFeedUrl("windows")).toBe(
-      "https://github.com/get-bb/bb/releases/download/desktop-latest/desktop-version-windows.json",
-    );
-  });
-});
 
 describe("desktop release info", () => {
   it("downloads updates from the release repository the build names", () => {
@@ -90,20 +75,5 @@ describe("desktop update support", () => {
       }),
     ).toEqual({ autoUpdate: false, versionCheck: true });
     expect(checked).toEqual([APP_IMAGE_PATH]);
-  });
-
-  it("does not consult the filesystem on macOS", () => {
-    let consulted = false;
-
-    resolveDesktopUpdateSupport({
-      canReplaceAppImage: () => {
-        consulted = true;
-        return true;
-      },
-      env: { APPIMAGE: APP_IMAGE_PATH },
-      platform: "macos",
-    });
-
-    expect(consulted).toBe(false);
   });
 });

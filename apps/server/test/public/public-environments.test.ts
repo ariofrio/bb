@@ -1,10 +1,17 @@
+import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
-import { getEnvironment } from "@bb/db";
+import {
+  createProjectSourceFolder,
+  getEnvironment,
+  setEnvironmentColumns,
+  threads,
+} from "@bb/db";
 import {
   registerTestHostRpcCapture,
   reportQueuedCommandSuccess,
   waitForQueuedCommand,
 } from "../helpers/commands.js";
+import { registerHostRpcResponder } from "../helpers/host-rpc.js";
 import { readJson } from "../helpers/json.js";
 import {
   seedEnvironment,
@@ -15,187 +22,6 @@ import {
 import { withTestHarness } from "../helpers/test-app.js";
 
 describe("public environments", () => {
-
-  it("stores viewed files per environment and diff target", async () => {
-    await withTestHarness(async (harness) => {
-      const { host } = seedHostSession(harness.deps, {
-        id: "host-environment-diff-viewed",
-      });
-      const { project } = seedProjectWithSource(harness.deps, {
-        hostId: host.id,
-      });
-      const environment = seedEnvironment(harness.deps, {
-        hostId: host.id,
-        projectId: project.id,
-        path: "/tmp/diff-viewed-env",
-        environmentProviderId: "git-worktree",
-      });
-      const other = seedEnvironment(harness.deps, {
-        hostId: host.id,
-        projectId: project.id,
-        path: "/tmp/diff-viewed-other-env",
-        environmentProviderId: "git-worktree",
-      });
-      const viewedUrl = (id: string) =>
-        `/api/v1/environments/${id}/diff/viewed`;
-      const send = (
-        id: string,
-        method: "PUT" | "DELETE" | "POST",
-        body: unknown,
-      ) =>
-        harness.app.request(viewedUrl(id), {
-          method,
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(body),
-        });
-      const list = async (id: string, query: string) =>
-        readJson(await harness.app.request(`${viewedUrl(id)}?${query}`));
-
-      const uncommitted = { type: "uncommitted" };
-      await send(environment.id, "PUT", {
-        target: uncommitted,
-        path: "a.ts",
-        revision: "rev-1",
-      });
-      await send(environment.id, "PUT", {
-        target: uncommitted,
-        path: "b.ts",
-        revision: "rev-b",
-      });
-      const remarked = await send(environment.id, "PUT", {
-        target: uncommitted,
-        path: "a.ts",
-        revision: "rev-2",
-      });
-      await expect(readJson(remarked)).resolves.toEqual({ ok: true });
-      await expect(list(environment.id, "target=uncommitted")).resolves.toEqual(
-        {
-          files: [
-            { path: "a.ts", revision: "rev-2" },
-            { path: "b.ts", revision: "rev-b" },
-          ],
-        },
-      );
-      await expect(
-        readJson(
-          await send(environment.id, "POST", {
-            target: "uncommitted",
-            paths: ["b.ts", "missing.ts", "b.ts"],
-          }),
-        ),
-      ).resolves.toEqual({ files: [{ path: "b.ts", revision: "rev-b" }] });
-      await expect(
-        readJson(
-          await send(environment.id, "POST", {
-            target: "uncommitted",
-            paths: [],
-          }),
-        ),
-      ).resolves.toEqual({ files: [] });
-      expect(
-        (
-          await send(environment.id, "POST", {
-            target: "uncommitted",
-            paths: Array.from({ length: 501 }, (_, i) => `${i}.ts`),
-          })
-        ).status,
-      ).toBe(400);
-      await send(environment.id, "PUT", {
-        target: { type: "commit", sha: "ABCDEF1" },
-        path: "a.ts",
-        revision: "rev-commit",
-      });
-
-      await expect(
-        list(environment.id, "target=commit&sha=abcdef1"),
-      ).resolves.toEqual({ files: [{ path: "a.ts", revision: "rev-commit" }] });
-      await expect(list(other.id, "target=uncommitted")).resolves.toEqual({
-        files: [],
-      });
-
-      await expect(
-        readJson(
-          await send(environment.id, "DELETE", {
-            target: uncommitted,
-            path: "a.ts",
-          }),
-        ),
-      ).resolves.toEqual({ ok: true });
-      await expect(list(environment.id, "target=uncommitted")).resolves.toEqual(
-        { files: [{ path: "b.ts", revision: "rev-b" }] },
-      );
-      await send(environment.id, "DELETE", { target: uncommitted });
-      await expect(list(environment.id, "target=uncommitted")).resolves.toEqual(
-        { files: [] },
-      );
-      await expect(
-        list(environment.id, "target=commit&sha=abcdef1"),
-      ).resolves.toEqual({ files: [{ path: "a.ts", revision: "rev-commit" }] });
-
-      const invalid = await send(environment.id, "PUT", {
-        target: uncommitted,
-        path: "",
-        revision: "rev",
-      });
-      expect(invalid.status).toBe(400);
-      const missing = await send("env_missing", "PUT", {
-        target: uncommitted,
-        path: "a.ts",
-        revision: "rev",
-      });
-      expect(missing.status).toBe(404);
-    });
-  });
-
-  it("renames an environment through the public update route", async () => {
-    await withTestHarness(async (harness) => {
-      const { host } = seedHostSession(harness.deps, {
-        id: "host-environment-rename",
-      });
-      const { project } = seedProjectWithSource(harness.deps, {
-        hostId: host.id,
-      });
-      const environment = seedEnvironment(harness.deps, {
-        hostId: host.id,
-        projectId: project.id,
-        environmentProviderId: "git-worktree",
-      });
-
-      const response = await harness.app.request(
-        `/api/v1/environments/${environment.id}`,
-        {
-          method: "PATCH",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ name: "  Review workspace  " }),
-        },
-      );
-
-      expect(response.status).toBe(200);
-      await expect(readJson(response)).resolves.toMatchObject({
-        id: environment.id,
-        name: "Review workspace",
-      });
-    });
-  });
-
-  it("rejects empty environment updates", async () => {
-    await withTestHarness(async (harness) => {
-      const response = await harness.app.request(
-        "/api/v1/environments/env_missing",
-        {
-          method: "PATCH",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({}),
-        },
-      );
-
-      expect(response.status).toBe(400);
-      await expect(readJson(response)).resolves.toMatchObject({
-        code: "invalid_request",
-      });
-    });
-  });
-
   it("lists workspace paths via host.list_paths for a personal-workspace environment", async () => {
     await withTestHarness(async (harness) => {
       const { host } = seedHostSession(harness.deps, {
@@ -219,10 +45,11 @@ describe("public environments", () => {
         harness,
         ({ command }) =>
           command.type === "host.list_paths" &&
-          command.path === "/tmp/personal-workspace",
+          command.rootPaths[0] === "/tmp/personal-workspace",
       );
       expect(pathsCommand.command).toMatchObject({
-        path: "/tmp/personal-workspace",
+        rootPaths: ["/tmp/personal-workspace"],
+        followRootSymlink: true,
         query: "app",
         includeFiles: true,
         includeDirectories: false,
@@ -249,6 +76,7 @@ describe("public environments", () => {
             name: "app.ts",
             score: 80,
             positions: [0, 1, 2],
+            rootPath: "/tmp/personal-workspace",
           },
         ],
         truncated: false,
@@ -264,9 +92,182 @@ describe("public environments", () => {
             name: "app.ts",
             score: 80,
             positions: [0, 1, 2],
+            folderPath: null,
           },
         ],
         truncated: false,
+      });
+    });
+  });
+
+  it("searches the project's and the environment's folders in one host search and says which folder each result is from", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-environment-paths-folders",
+      });
+      const searched: string[][] = [];
+      registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: ({ command }) => {
+          if (command.type !== "host.list_paths") {
+            throw new Error(`Unexpected RPC ${command.type}`);
+          }
+          searched.push(command.rootPaths);
+          return {
+            ok: true,
+            result: {
+              paths: command.rootPaths.map((rootPath) => ({
+                kind: "file" as const,
+                path: "src/app.ts",
+                name: "app.ts",
+                score: 50,
+                positions: [],
+                rootPath,
+              })),
+              truncated: true,
+            },
+          };
+        },
+      });
+      const { project, source } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: "/work/app",
+      });
+      createProjectSourceFolder(harness.db, harness.hub, {
+        projectId: project.id,
+        projectSourceId: source.id,
+        path: "/work/api",
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: "/work/app",
+      });
+      setEnvironmentColumns(harness.db, environment.id, {
+        additionalPaths: [{ path: "/work/extra", replaces: null }],
+      });
+
+      const response = await harness.app.request(
+        `/api/v1/environments/${environment.id}/paths?query=app&includeFiles=true&includeDirectories=false`,
+      );
+
+      expect(response.status).toBe(200);
+      expect(searched).toEqual([["/work/app", "/work/api", "/work/extra"]]);
+      await expect(readJson(response)).resolves.toEqual({
+        paths: [
+          expect.objectContaining({ path: "src/app.ts", folderPath: null }),
+          expect.objectContaining({
+            path: "src/app.ts",
+            folderPath: "/work/api",
+          }),
+          expect.objectContaining({
+            path: "src/app.ts",
+            folderPath: "/work/extra",
+          }),
+        ],
+        truncated: true,
+      });
+
+      for (const [folders, expected] of [
+        ["main", ["/work/app"]],
+        ["extra", ["/work/api", "/work/extra"]],
+      ] as const) {
+        searched.length = 0;
+        const scoped = await harness.app.request(
+          `/api/v1/environments/${environment.id}/paths?query=app&includeFiles=true&includeDirectories=false&folders=${folders}`,
+        );
+        expect(scoped.status).toBe(200);
+        expect(searched).toEqual([expected]);
+      }
+    });
+  });
+
+  it("answers an extra-folders search with no extra folders without calling the host", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-environment-paths-no-extra",
+      });
+      registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: ({ command }) => {
+          throw new Error(`Unexpected RPC ${command.type}`);
+        },
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: "/work/app",
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: "/work/app",
+      });
+
+      const response = await harness.app.request(
+        `/api/v1/environments/${environment.id}/paths?query=app&includeFiles=true&includeDirectories=false&folders=extra`,
+      );
+
+      expect(response.status).toBe(200);
+      await expect(readJson(response)).resolves.toEqual({
+        paths: [],
+        truncated: false,
+      });
+    });
+  });
+
+  it("searches the project's folders for the chosen machine before a thread has an environment", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-project-paths-folders",
+      });
+      const searched: string[][] = [];
+      registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: ({ command }) => {
+          if (command.type !== "host.list_paths") {
+            throw new Error(`Unexpected RPC ${command.type}`);
+          }
+          searched.push(command.rootPaths);
+          return {
+            ok: true,
+            result: {
+              paths: command.rootPaths.map((rootPath) => ({
+                kind: "file" as const,
+                path: "README.md",
+                name: "README.md",
+                score: 50,
+                positions: [],
+                rootPath,
+              })),
+              truncated: false,
+            },
+          };
+        },
+      });
+      const { project, source } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: "/work/app",
+      });
+      createProjectSourceFolder(harness.db, harness.hub, {
+        projectId: project.id,
+        projectSourceId: source.id,
+        path: "/work/docs",
+      });
+
+      const response = await harness.app.request(
+        `/api/v1/projects/${project.id}/paths?hostId=${host.id}&query=readme&includeFiles=true&includeDirectories=true`,
+      );
+
+      expect(response.status).toBe(200);
+      expect(searched).toEqual([["/work/app", "/work/docs"]]);
+      await expect(readJson(response)).resolves.toMatchObject({
+        paths: [
+          { path: "README.md", folderPath: null },
+          { path: "README.md", folderPath: "/work/docs" },
+        ],
       });
     });
   });
@@ -531,6 +532,56 @@ describe("environment list and delete", () => {
       });
     });
   });
+
+  it.each([
+    { method: "DELETE", path: "" },
+    { method: "POST", path: "/cleanup" },
+    { method: "POST", path: "/cleanup?recover=true" },
+  ])(
+    "reports live threads for $method $path while an archived thread still runs",
+    async ({ method, path }) => {
+      await withTestHarness(async (harness) => {
+        const { host } = seedHostSession(harness.deps, {
+          id: "host-env-archived-running",
+        });
+        const { project } = seedProjectWithSource(harness.deps, {
+          hostId: host.id,
+        });
+        const environment = seedEnvironment(harness.deps, {
+          hostId: host.id,
+          projectId: project.id,
+          path: "/tmp/env-archived-running",
+          environmentProviderId: "git-worktree",
+          providerOwnsPath: true,
+        });
+        const thread = seedThread(harness.deps, {
+          environmentId: environment.id,
+          projectId: project.id,
+          status: "active",
+        });
+        harness.db
+          .update(threads)
+          .set({ archivedAt: Date.now() })
+          .where(eq(threads.id, thread.id))
+          .run();
+
+        const response = await harness.app.request(
+          `/api/v1/environments/${environment.id}${path}`,
+          { method },
+        );
+
+        expect(response.status).toBe(409);
+        await expect(readJson(response)).resolves.toMatchObject({
+          message: "Environment still has live threads",
+        });
+        expect(getEnvironment(harness.db, environment.id)).toMatchObject({
+          status: "ready",
+          teardownStatus: null,
+          retireAt: null,
+        });
+      });
+    },
+  );
 
   it("refuses to delete an environment with live threads", async () => {
     await withTestHarness(async (harness) => {

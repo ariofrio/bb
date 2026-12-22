@@ -13,6 +13,7 @@ afterEach(cleanup);
 function thread(
   environmentId: string | null,
   id = "thr_row",
+  workEnvironmentIds: readonly string[] = [],
 ): PluginSidebarThread {
   return {
     id,
@@ -37,7 +38,6 @@ function thread(
       backgroundAgents: 0,
       backgroundCommands: 0,
       planMode: 0,
-      goals: 0,
     },
     indicator: "none",
     indicatorLabel: null,
@@ -66,6 +66,8 @@ function thread(
     updatedAt: 1,
     lastReadAt: 1,
     latestAttentionAt: 1,
+    experimental_statusChangedAt: 0,
+    experimental_workEnvironmentIds: workEnvironmentIds,
   };
 }
 
@@ -203,6 +205,64 @@ describe("pull request row metadata", () => {
     ]);
   });
 
+  it("draws the PRs of the environments a thread with none works in", async () => {
+    const shared = pullRequest();
+    const other = pullRequest({
+      number: 7001,
+      url: "https://github.com/get-bb/bb/pull/7001",
+    });
+    const harness = thread(null, "thr_harness", [
+      "env_made",
+      "env_same_pr",
+      "env_other_pr",
+      "env_absent",
+    ]);
+    const view = renderRow(
+      { thread: harness, listed: [harness, thread("env_row")] },
+      {
+        env_row: { outcome: "absent" },
+        env_made: { outcome: "available", pullRequest: shared },
+        env_same_pr: { outcome: "available", pullRequest: shared },
+        env_other_pr: { outcome: "available", pullRequest: other },
+        env_absent: { outcome: "absent" },
+      },
+    );
+    const badges = await view.findAllByRole("img", { name: /Pull request #/ });
+    expect(badges.map((badge) => badge.textContent)).toEqual([
+      "#6143",
+      "#7001",
+    ]);
+    expect(view.inspection.rpcCalls).toMatchObject([
+      {
+        method: "pullRequests",
+        input: {
+          keys: [
+            "env_absent",
+            "env_made",
+            "env_other_pr",
+            "env_row",
+            "env_same_pr",
+          ],
+        },
+      },
+    ]);
+  });
+
+  it("ignores the environments a thread with its own environment works in", async () => {
+    const view = renderRow(
+      { thread: thread("env_row", "thr_row", ["env_made"]) },
+      {
+        env_row: { outcome: "absent" },
+        env_made: { outcome: "available", pullRequest: pullRequest() },
+      },
+    );
+    await waitFor(() => expect(view.inspection.rpcCalls).toHaveLength(1));
+    expect(view.inspection.rpcCalls[0]).toMatchObject({
+      input: { keys: ["env_row"] },
+    });
+    expect(view.queryByRole("img")).toBeNull();
+  });
+
   it.each<[string, EnvironmentPullRequest]>([
     ["there is no PR", { outcome: "absent" }],
     [
@@ -218,13 +278,33 @@ describe("pull request row metadata", () => {
   it.each<[Partial<PullRequest>, string]>([
     [{ checks: passingChecks }, "open, checks passing"],
     [
-      { checks: { ...passingChecks, state: "failing" } },
+      {
+        attention: "checks_failed",
+        checks: { ...passingChecks, state: "failing" },
+      },
       "open, checks failing",
     ],
-    [{ attention: "conflicts" }, "open, conflicts, checks running"],
-    [{ checks: { ...passingChecks, state: "no_checks" } }, "open"],
+    [{ attention: "conflicts" }, "open, conflicts with main, checks running"],
     [
-      { state: "draft", checks: { ...passingChecks, state: "failing" } },
+      {
+        attention: "changes_requested",
+        review: { state: "changes_requested", reviewRequestCount: 0 },
+      },
+      "open, changes requested, checks running",
+    ],
+    [
+      {
+        attention: "none",
+        checks: { ...passingChecks, state: "no_checks" },
+      },
+      "open",
+    ],
+    [
+      {
+        state: "draft",
+        attention: "draft",
+        checks: { ...passingChecks, state: "failing" },
+      },
       "draft, checks failing",
     ],
     [{ state: "merged", attention: "merged" }, "merged"],
@@ -243,8 +323,8 @@ describe("pull request row metadata", () => {
     ).toBeTruthy();
   });
 
-  it("draws a glyph only while checks run, after they fail, or on conflicts", async () => {
-    const glyphs = async (overrides: Partial<PullRequest>) => {
+  it("draws a cross when the PR needs action, else a dot while checks run", async () => {
+    const glyph = async (overrides: Partial<PullRequest>) => {
       const view = renderRow(
         { thread: thread("env_row") },
         {
@@ -257,20 +337,75 @@ describe("pull request row metadata", () => {
       const badge = await view.findByRole("img", {
         name: /Pull request #6143/,
       });
-      const count = badge.childNodes.length;
+      const drawn =
+        badge.childNodes.length === 1
+          ? "none"
+          : badge.querySelector(".bg-attention") !== null
+            ? "dot"
+            : "cross";
       view.unmount();
-      return count;
+      return drawn;
     };
-    expect(await glyphs({ checks: passingChecks })).toBe(1);
+    const behind: PullRequest["mergeability"] = {
+      state: "blocked",
+      mergeStateStatus: "BEHIND",
+      mergeable: "MERGEABLE",
+    };
+    const changesRequested: PullRequest["review"] = {
+      state: "changes_requested",
+      reviewRequestCount: 0,
+    };
     expect(
-      await glyphs({ checks: { ...passingChecks, state: "failing" } }),
-    ).toBe(2);
+      await glyph({ attention: "ready_to_merge", checks: passingChecks }),
+    ).toBe("none");
+    expect(await glyph({ attention: "checks_pending" })).toBe("dot");
     expect(
-      await glyphs({ checks: { ...passingChecks, state: "pending" } }),
-    ).toBe(2);
+      await glyph({
+        attention: "review_requested",
+        review: { state: "review_required", reviewRequestCount: 1 },
+      }),
+    ).toBe("dot");
     expect(
-      await glyphs({ attention: "conflicts", checks: passingChecks }),
-    ).toBe(2);
+      await glyph({
+        attention: "checks_failed",
+        checks: { ...passingChecks, state: "failing" },
+      }),
+    ).toBe("cross");
+    expect(await glyph({ attention: "conflicts", checks: passingChecks })).toBe(
+      "cross",
+    );
+    expect(
+      await glyph({
+        attention: "changes_requested",
+        review: changesRequested,
+        checks: passingChecks,
+      }),
+    ).toBe("cross");
+    expect(
+      await glyph({ attention: "changes_requested", review: changesRequested }),
+    ).toBe("cross");
+    expect(
+      await glyph({
+        attention: "blocked",
+        mergeability: behind,
+        checks: passingChecks,
+      }),
+    ).toBe("cross");
+    expect(
+      await glyph({
+        attention: "blocked",
+        mergeability: { ...behind, mergeStateStatus: "BLOCKED" },
+        checks: passingChecks,
+      }),
+    ).toBe("cross");
+    expect(
+      await glyph({
+        state: "merged",
+        attention: "merged",
+        review: changesRequested,
+        checks: { ...passingChecks, state: "failing" },
+      }),
+    ).toBe("none");
   });
 
   it("shows the number, title and check counts in a tooltip on hover", async () => {

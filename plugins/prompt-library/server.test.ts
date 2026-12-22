@@ -33,8 +33,10 @@ function entry(
   };
 }
 
+type HistoryListArgs = { cursor?: string; limit?: number | string };
+
 function historyList(history: HistoryEntry[]) {
-  return vi.fn(async (args: { cursor?: string; limit?: string } = {}) => {
+  return vi.fn(async (args: HistoryListArgs = {}) => {
     const newestFirst = [...history].sort(
       (left, right) =>
         right.createdAt - left.createdAt || right.id.localeCompare(left.id),
@@ -67,7 +69,7 @@ async function setup(
       },
     },
   });
-  await plugin(fake.bb);
+  plugin(fake.bb);
   const call = (method: string, input: unknown) =>
     fake.harness.behavior.callRpc(method, input);
   return { ...fake, history, list, call };
@@ -328,7 +330,7 @@ describe("prompt library server", () => {
       100,
       200,
     );
-    await plugin(bb);
+    plugin(bb);
     const result = await harness.behavior.runCli(["list", "--json"]);
     expect(JSON.parse(result.stdout ?? "")).toEqual([
       {

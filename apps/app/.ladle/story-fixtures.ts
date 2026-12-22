@@ -25,7 +25,7 @@ import {
 } from "@bb/test-helpers/domain-fixtures";
 import { makeProjectResponse } from "../src/test/fixtures/projects";
 import { getProviderIconInfo } from "../src/lib/provider-icon";
-import type { PickerOption } from "../src/components/pickers/OptionPicker";
+import type { PickerOption } from "@bb/shared-ui/option-picker";
 import type { ModelPickerOption } from "../src/components/pickers/model-picker-option";
 import type { ProjectSelectorOption } from "../src/components/pickers/ProjectSelector";
 import type { ReuseThreadOption } from "../src/components/pickers/ReuseEnvironmentPicker";
@@ -35,6 +35,10 @@ import type {
   TypeaheadConfig,
 } from "../src/components/promptbox/ComposerBox";
 import type { WorkspaceStatus } from "bb-plugin-bb--git/contract";
+import {
+  makeWorkspaceMergeBase,
+  makeWorkspaceStatus as makeGitWorkspaceStatus,
+} from "bb-plugin-bb--git/testing";
 
 const noop = () => {};
 
@@ -88,7 +92,6 @@ export function makeAttachmentsConfig(
   overrides: Partial<AttachmentsConfig> = {},
 ): AttachmentsConfig {
   const base: AttachmentsConfig = {
-    items: [],
     projectId: PROJECT_IDS.bb,
     onAttachFiles: async () => [],
     onUpdate: noop,
@@ -124,12 +127,16 @@ const storyClaudeCodeProvider = makeStoryProvider(
   "Claude Code",
   "Brain",
 );
-const storyCursorProvider = makeStoryProvider("acp-cursor", "Cursor", "Zap");
+const storyGrokBuildProvider = makeStoryProvider(
+  "acp-grok",
+  "Grok Build",
+  "Zap",
+);
 export const STORY_CLAUDE_CODE_PROVIDER_ID = storyClaudeCodeProvider.id;
-export const STORY_CURSOR_PROVIDER_ID = storyCursorProvider.id;
+export const STORY_GROK_BUILD_PROVIDER_ID = storyGrokBuildProvider.id;
 
 export const STORY_PROVIDERS_BY_ID: ReadonlyMap<string, ProviderInfo> = new Map(
-  [storyCodexProvider, storyClaudeCodeProvider, storyCursorProvider].map(
+  [storyCodexProvider, storyClaudeCodeProvider, storyGrokBuildProvider].map(
     (provider) => [provider.id, provider],
   ),
 );
@@ -361,7 +368,7 @@ export const STORY_ENVIRONMENT_PROVIDERS: readonly SystemEnvironmentProvider[] =
     {
       machineProviderId: null,
       id: "personal-workspace",
-      displayName: "Personal workspace",
+      displayName: "Personal folder",
       description: "Create a personal directory without a project.",
       icon: "Folder",
       logoUrl: null,
@@ -413,6 +420,7 @@ export function makeExecutionControlsProps(
     reasoning: {
       value: "medium",
       options: STORY_CODEX_REASONING,
+      isLoading: false,
       onChange: noop,
     },
   };
@@ -496,6 +504,7 @@ export function useInteractiveExecutionControls(
     reasoning: {
       value: reasoning,
       options: catalog.reasoning,
+      isLoading: false,
       onChange: setReasoning,
     },
     ...(base.serviceTier
@@ -565,7 +574,7 @@ export function makeProviderCliStatus(
       ? { displayName: "Codex", executableName: "codex" }
       : provider === "claude-code"
         ? { displayName: "Claude Code", executableName: "claude" }
-        : { displayName: "Cursor", executableName: "agent" };
+        : { displayName: "Grok Build", executableName: "grok" };
   return {
     displayName: identity.displayName,
     executableName: identity.executableName,
@@ -603,16 +612,7 @@ export function makeEnvironment(
 export function makeWorkspaceStatus(
   overrides: Partial<WorkspaceStatus> = {},
 ): WorkspaceStatus {
-  const base: WorkspaceStatus = {
-    workingTree: {
-      hasUncommittedChanges: false,
-      state: "clean",
-      insertions: 0,
-      deletions: 0,
-      lineStatsComplete: true,
-      fileCount: 0,
-      files: [],
-    },
+  return makeGitWorkspaceStatus({
     branch: {
       currentBranch: BRANCH_NAMES.feature,
       defaultBranch: BRANCH_NAMES.default,
@@ -622,20 +622,10 @@ export function makeWorkspaceStatus(
       branchName: BRANCH_NAMES.feature,
       headSha: null,
     },
-    mergeBase: {
+    mergeBase: makeWorkspaceMergeBase({
       mergeBaseBranch: BRANCH_NAMES.default,
       baseRef: null,
-      aheadCount: 0,
-      behindCount: 0,
-      squashMergeCheckComplete: true,
-      hasCommittedUnmergedChanges: false,
-      commits: [],
-      insertions: 0,
-      deletions: 0,
-      lineStatsComplete: true,
-      fileCount: 0,
-      files: [],
-    },
-  };
-  return { ...base, ...overrides };
+    }),
+    ...overrides,
+  });
 }

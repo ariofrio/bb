@@ -8,7 +8,6 @@ import {
 } from "@bb/config/runtime";
 import { makeTempDir } from "@bb/test-helpers";
 import {
-  createStartWorktreeCommand,
   resolveDevCloud,
   resolveDevLaunchMode,
   STAGING_CLOUD_URL,
@@ -165,22 +164,6 @@ describe("run-dev", () => {
     });
   });
 
-  it("inherits prod bb skills for ordinary checkout dev apps", () => {
-    const homeDir = path.resolve("/Users/tester");
-    const repoRoot = path.join(homeDir, "src", "bb");
-    const config = resolveDevInstanceConfig({
-      homeDir,
-      repoRoot,
-    });
-
-    expect(resolveInheritedDevSkillsRootPaths({ homeDir, repoRoot })).toEqual([
-      path.join(homeDir, ".bb", "skills"),
-    ]);
-    expect(toDevProcessEnv({ baseEnv: {}, config })).toMatchObject({
-      BB_INHERITED_SKILLS_ROOTS: path.join(homeDir, ".bb", "skills"),
-    });
-  });
-
   it("strips parent thread context from dev child processes", () => {
     const config = resolveDevInstanceConfig({
       homeDir: "/Users/tester",
@@ -225,22 +208,6 @@ describe("run-dev", () => {
     expect(env.BB_SERVER_URL).toBe(config.serverUrl);
   });
 
-  it("runs the production-style source launcher for worktree start", () => {
-    const command = createStartWorktreeCommand();
-    expect(createStartWorktreeCommand(false, true).args).toContain(
-      "--perf-diagnostics",
-    );
-
-    expect(command.command).toBe(process.execPath);
-    expect(command.args).toEqual([
-      "--conditions=source",
-      "--import",
-      "tsx",
-      path.resolve(import.meta.dirname, "../../..", "scripts/start-bb.mjs"),
-      "--worktree-runtime-policy",
-    ]);
-  });
-
   it("accepts only the supported dev launch mode", () => {
     expect(resolveDevLaunchMode([])).toBe("vite");
     expect(resolveDevLaunchMode(["--worktree"])).toBe("worktree");
@@ -278,24 +245,6 @@ describe("run-dev", () => {
     ).toBe(`http://bb.localhost:${config.ports.cloudPort}`);
   });
 
-  it.each(["vite", "worktree"] as const)(
-    "preserves an explicit onboarding override in %s mode",
-    (mode) => {
-      const config = resolveDevInstanceConfig({
-        homeDir: "/Users/tester",
-        repoRoot: "/Users/tester/src/bb",
-      });
-      const env = toDevLaunchProcessEnv({
-        baseEnv: { BB_SKIP_ONBOARDING: "0" },
-        cloud: "local",
-        config,
-        mode,
-      });
-
-      expect(env.BB_SKIP_ONBOARDING).toBe("0");
-    },
-  );
-
   it("uses production serving with checkout-specific dev selectors", () => {
     const config = resolveDevInstanceConfig({
       homeDir: "/Users/tester",
@@ -320,6 +269,7 @@ describe("run-dev", () => {
       BB_HOST_DAEMON_PORT: String(config.ports.hostDaemonPort),
       BB_SERVER_PORT: String(config.ports.serverPort),
       BB_SERVER_URL: config.serverUrl,
+      BB_QUERY_PLAN_AUDIT: "1",
       BB_SKIP_ONBOARDING: "1",
       BB_TELEMETRY: "false",
       NODE_ENV: "production",

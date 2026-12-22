@@ -1,8 +1,9 @@
 import { useEffect, type ReactNode } from "react";
-import type { ThreadQueuedMessage } from "@bb/domain";
+import type { ThreadQueuedMessage, ThreadStatus } from "@bb/domain";
 import { cn } from "@bb/shared-ui/lib/utils";
 import { formatQueuedMessagePreview } from "@bb/client-core";
 import { queuedMessageFallbackTitle } from "@/lib/queued-message-wait";
+import { useSecondTick } from "@/hooks/useSecondTick";
 import {
   PROMPT_STACK_CARD_HEADER_BUTTON_CLASS,
   PromptStackCard,
@@ -11,6 +12,8 @@ import { QueuedMessagesCountPill } from "@/components/promptbox/banner/QueuedMes
 import {
   getQueuedMessagesDrawerHeight,
   QUEUED_MESSAGES_COLLAPSED_HEIGHT,
+  QUEUED_MESSAGE_ROW_HEIGHT,
+  useQueuedMessagesDrawerViewport,
 } from "@/components/promptbox/banner/queued-messages-layout";
 import type { PromptMentionLinkResolver } from "@bb/client-core";
 import { defineSplit, SplitLoadFailure } from "@/lib/define-split";
@@ -27,6 +30,12 @@ export interface QueuedMessageGroupBoundaryRequest {
 export interface QueuedMessageEditRequest {
   queuedMessageId: string;
   queuedMessageIndex: number;
+}
+
+export interface QueuedMessageSendTimeRequest {
+  expectedUpdatedAt: number;
+  queuedMessageId: string;
+  sendAt: number | null;
 }
 
 export interface QueuedMessageInlineEditor {
@@ -50,9 +59,11 @@ export interface QueuedMessagesListProps {
   onReorder: (request: QueuedMessageReorderRequest) => void;
   onSetGroupBoundary: (request: QueuedMessageGroupBoundaryRequest) => void;
   onEdit: (request: QueuedMessageEditRequest) => void;
+  onChangeSendTime: (request: QueuedMessageSendTimeRequest) => Promise<void>;
   onDelete: (id: string) => void;
   expanded: boolean;
   onExpandedChange: (expanded: boolean) => void;
+  threadStatus: ThreadStatus;
 }
 
 function QueuedMessagesCardFrame({
@@ -102,13 +113,19 @@ function isAttachedToComposer({
 }
 
 function QueuedMessagesListLoading(props: QueuedMessagesListProps) {
+  const drawerViewport = useQueuedMessagesDrawerViewport();
+  const now = useSecondTick();
   return (
     <QueuedMessagesCardFrame
       attached={isAttachedToComposer(props)}
       expanded={props.expanded}
       height={
         props.expanded
-          ? getQueuedMessagesDrawerHeight(props)
+          ? getQueuedMessagesDrawerHeight({
+              ...props,
+              viewport: drawerViewport,
+              availableSurfaceHeight: null,
+            })
           : QUEUED_MESSAGES_COLLAPSED_HEIGHT
       }
       queuedMessageCount={props.queuedMessages.length}
@@ -118,12 +135,17 @@ function QueuedMessagesListLoading(props: QueuedMessagesListProps) {
           {props.queuedMessages.map((message) => (
             <div
               key={message.id}
-              className="flex h-[33px] items-center px-3.5 text-xs"
+              className="flex items-center px-3.5 text-xs"
+              style={{
+                height: QUEUED_MESSAGE_ROW_HEIGHT,
+              }}
             >
               <span className="truncate">
                 {message.payload.kind === "retry"
-                  ? queuedMessageFallbackTitle({ ...message, now: Date.now() })
-                  : formatQueuedMessagePreview(message.content)}
+                  ? queuedMessageFallbackTitle({ ...message, now })
+                  : formatQueuedMessagePreview(message.content, {
+                      startsThread: props.threadStatus === "pending",
+                    })}
               </span>
             </div>
           ))}
@@ -137,11 +159,16 @@ function QueuedMessagesListFailure({
   retry,
   ...props
 }: QueuedMessagesListProps & { retry: () => void }) {
+  const drawerViewport = useQueuedMessagesDrawerViewport();
   return (
     <QueuedMessagesCardFrame
       attached={isAttachedToComposer(props)}
       expanded
-      height={getQueuedMessagesDrawerHeight(props)}
+      height={getQueuedMessagesDrawerHeight({
+        ...props,
+        viewport: drawerViewport,
+        availableSurfaceHeight: null,
+      })}
       queuedMessageCount={props.queuedMessages.length}
     >
       <SplitLoadFailure retry={retry} />

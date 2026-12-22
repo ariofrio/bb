@@ -1,7 +1,6 @@
 import { useCallback } from "react";
 import {
   getEnvironmentFilePreviewSourceAtRef,
-  type HostFileTabState,
   type ThreadStorageFileTabState,
   type WorkspaceFileTabState,
 } from "@bb/client-core";
@@ -13,10 +12,16 @@ import {
 import type { FileOpenerOverride } from "@/lib/plugin-slot-resolvers";
 import type { OpenSecondaryPanelTabRequest } from "./useThreadFileTabs";
 
+export interface PanelFileScopeWorktree {
+  id: string;
+  hostId: string;
+}
+
 export interface PanelFileScope {
   threadId: string | null;
   environmentId: string | null;
   hostId: string | null;
+  worktrees: readonly PanelFileScopeWorktree[];
 }
 
 interface PanelFileOpenOptions {
@@ -35,10 +40,6 @@ interface UsePanelFilesArgs {
 
 export interface PanelFiles {
   openFilePreview: (intent: AppFilePreviewIntent) => boolean;
-  openHostFile: (
-    file: HostFileTabState,
-    options?: PanelFileOpenOptions,
-  ) => void;
   openStorageFile: (
     file: ThreadStorageFileTabState,
     options?: PanelFileOpenOptions,
@@ -53,13 +54,22 @@ function livePreviewRequest(
   intent: AppFilePreviewIntent,
   scope: PanelFileScope | null,
 ): OpenSecondaryPanelTabRequest | null {
-  const normalized = normalizeExperimentalFileOpenOptions(intent);
+  const normalized = normalizeExperimentalFileOpenOptions({
+    target: intent.target,
+    location: intent.location,
+  });
   if (normalized === null) return null;
   const { target } = normalized;
   const lineRange = toFilePreviewLineRange(normalized.location);
   switch (target.kind) {
     case "workspace":
-      if (scope !== null && target.environmentId !== scope.environmentId) {
+      if (
+        scope !== null &&
+        target.environmentId !== scope.environmentId &&
+        !scope.worktrees.some(
+          (worktree) => worktree.id === target.environmentId,
+        )
+      ) {
         return null;
       }
       return {
@@ -83,7 +93,14 @@ function livePreviewRequest(
           tab: { lineRange, path: target.path },
         };
       }
-      if (scope.environmentId === null || target.hostId !== scope.hostId) {
+      if (scope.environmentId === null) {
+        return {
+          kind: "host-file-preview",
+          hostId: target.hostId,
+          tab: { lineRange, path: target.path },
+        };
+      }
+      if (target.hostId !== scope.hostId) {
         return null;
       }
       return {
@@ -99,6 +116,8 @@ function livePreviewRequest(
       };
   }
 }
+
+export const NO_PANEL_FILE_WORKTREES: readonly PanelFileScopeWorktree[] = [];
 
 export function usePanelFiles({
   available,
@@ -118,16 +137,25 @@ export function usePanelFiles({
     },
     [openTab],
   );
-  const openHostFile = useCallback(
-    (file: HostFileTabState, options?: PanelFileOpenOptions) => {
-      openTab({ kind: "host-file-preview", tab: file }, options);
-    },
-    [openTab],
-  );
+  const hasScope = scope !== null;
+  const scopeThreadId = scope?.threadId ?? null;
+  const scopeEnvironmentId = scope?.environmentId ?? null;
+  const scopeHostId = scope?.hostId ?? null;
+  const scopeWorktrees = scope?.worktrees ?? NO_PANEL_FILE_WORKTREES;
   const openFilePreview = useCallback(
     (intent: AppFilePreviewIntent) => {
       if (!available) return false;
-      const request = livePreviewRequest(intent, scope);
+      const request = livePreviewRequest(
+        intent,
+        hasScope
+          ? {
+              threadId: scopeThreadId,
+              environmentId: scopeEnvironmentId,
+              hostId: scopeHostId,
+              worktrees: scopeWorktrees,
+            }
+          : null,
+      );
       if (request === null) return false;
       const tab = openTab(
         request,
@@ -137,7 +165,16 @@ export function usePanelFiles({
       reveal();
       return true;
     },
-    [available, openTab, reveal, scope],
+    [
+      available,
+      hasScope,
+      openTab,
+      reveal,
+      scopeEnvironmentId,
+      scopeHostId,
+      scopeThreadId,
+      scopeWorktrees,
+    ],
   );
-  return { openFilePreview, openHostFile, openStorageFile, openWorkspaceFile };
+  return { openFilePreview, openStorageFile, openWorkspaceFile };
 }

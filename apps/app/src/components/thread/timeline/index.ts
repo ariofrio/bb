@@ -16,12 +16,9 @@ export type {
   ThreadTimelineEditMessageHandler,
   ThreadTimelineEditMessageTarget,
   ThreadTimelineInlineMessageEditor,
-  ThreadTimelineForkMessageHandler,
   ThreadTimelineAddToChatHandler,
-  ThreadTimelineConsumerMessageAction,
   ThreadTimelineLinkHandler,
   ThreadTimelineLocalFileLink,
   ThreadTimelineLocalFileLinkHandler,
-  ThreadTimelineUnreadDividerAnchor,
   ThreadTimelineUnreadDividerPlacement,
 } from "./types.js";

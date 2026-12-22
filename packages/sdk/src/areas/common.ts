@@ -16,9 +16,37 @@ export function signalRequestArgs(
   return signal === undefined ? [] : [{ init: { signal } }];
 }
 
+export function decimalQueryValue(value: number | string): string;
+export function decimalQueryValue(
+  value: number | string | undefined,
+): string | undefined;
+export function decimalQueryValue(
+  value: number | string | undefined,
+): string | undefined {
+  return value === undefined ? undefined : String(value);
+}
+
+export function booleanQueryValue(
+  value: boolean | "true" | "false",
+): "true" | "false";
+export function booleanQueryValue(
+  value: boolean | "true" | "false" | undefined,
+): "true" | "false" | undefined;
+export function booleanQueryValue(
+  value: boolean | "true" | "false" | undefined,
+): "true" | "false" | undefined {
+  if (typeof value !== "boolean") {
+    return value;
+  }
+  return value ? "true" : "false";
+}
+
 export async function readExecutionOptions(
   transport: BbSdkTransport,
-  input: SystemExecutionOptionsQuery & { signal?: AbortSignal },
+  input: Omit<SystemExecutionOptionsQuery, "preferCached"> & {
+    preferCached?: boolean;
+    signal?: AbortSignal;
+  },
 ): Promise<SystemExecutionOptionsResponse> {
   return transport.readJson(
     transport.api.v1.system["execution-options"].$get(
@@ -29,6 +57,12 @@ export async function readExecutionOptions(
           projectId: input.projectId,
           providerId: input.providerId,
           selectedModel: input.selectedModel,
+          preferCached:
+            input.preferCached === undefined
+              ? undefined
+              : input.preferCached
+                ? "true"
+                : "false",
         },
       },
       ...signalRequestArgs(input.signal),

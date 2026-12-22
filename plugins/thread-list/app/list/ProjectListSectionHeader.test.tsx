@@ -4,7 +4,6 @@ import { cleanup, fireEvent, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { NO_COLLAPSED_CHILD_ACTIVITY } from "../model/thread-activity.js";
 import type {
   PluginSidebarSplitLayout,
   PluginSidebarThreadRowStatus,
@@ -18,7 +17,6 @@ import { makeSidebarThread } from "../model/fixtures.js";
 
 installTestPluginRuntime();
 const { TopLevelSidebarSection } = await import("./TopLevelSidebarSection.js");
-const { SidebarControlButton } = await import("../rows/SidebarRowControls.js");
 const { SectionThreadDndProvider } =
   await import("../dnd/SectionThreadDndContext.js");
 
@@ -50,6 +48,7 @@ function dndState(
 ): SectionThreadDndState {
   return {
     activeItemId: activeThread?.id ?? null,
+    isDragging: activeThread !== null,
     draggedThreadIds: null,
     activeThread,
     dragOverParentKey,
@@ -84,46 +83,6 @@ function renderSectionWithDrag(state: SectionThreadDndState): string | null {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
-});
-
-describe("SidebarControlButton", () => {
-  it("drops pointer focus before a section action opens a picker", () => {
-    let triggerWasFocused = true;
-    renderTree(
-      <SidebarControlButton
-        label="New thread"
-        icon="MessageSquarePlus"
-        onClick={() => {
-          triggerWasFocused =
-            document.activeElement ===
-            screen.getByRole("button", { name: "New thread" });
-        }}
-      />,
-    );
-    const trigger = screen.getByRole("button", { name: "New thread" });
-    trigger.focus();
-
-    fireEvent.click(trigger, { detail: 1 });
-
-    expect(triggerWasFocused).toBe(false);
-    expect(document.activeElement).not.toBe(trigger);
-  });
-
-  it("retains section-action focus for keyboard activation", () => {
-    renderTree(
-      <SidebarControlButton
-        label="New thread"
-        icon="MessageSquarePlus"
-        onClick={vi.fn()}
-      />,
-    );
-    const trigger = screen.getByRole("button", { name: "New thread" });
-    trigger.focus();
-
-    fireEvent.click(trigger, { detail: 0 });
-
-    expect(document.activeElement).toBe(trigger);
-  });
 });
 
 describe("TopLevelSidebarSection", () => {
@@ -205,52 +164,13 @@ describe("TopLevelSidebarSection", () => {
     ).toBeNull();
   });
 
-  it("keeps collapsed activity inside the trailing controls slot", () => {
-    renderTree(
-      <TopLevelSidebarSection
-        label="TODO"
-        actions={
-          <>
-            <button type="button">Display</button>
-            <button type="button">Actions</button>
-            <button type="button">New thread</button>
-          </>
-        }
-        actionsAlwaysVisible
-        actionsMobileAlways
-        collapsedActivity={{
-          ...NO_COLLAPSED_CHILD_ACTIVITY,
-          working: true,
-          runtimeWorking: true,
-        }}
-        collapseControl={{ isCollapsed: true, onToggleCollapsed: vi.fn() }}
-      >
-        <div>Active thread</div>
-      </TopLevelSidebarSection>,
-    );
-
-    const indicator = document.querySelector(
-      '[data-thread-status-glyph="runtime"]',
-    );
-    const activitySlot = indicator?.closest(
-      "[data-sidebar-collapsed-activity-edge]",
-    );
-    const trailingControls = activitySlot?.parentElement;
-
-    expect(
-      trailingControls?.hasAttribute("data-sidebar-trailing-controls"),
-    ).toBe(true);
-    expect(trailingControls?.className).toContain("relative");
-    expect(activitySlot?.className).toContain("max-md:static");
-    expect(screen.queryByText("Active thread")).toBeNull();
-  });
-
   it("rolls a hidden split thread up to a collapsed top-level section", () => {
     renderTree(
       <TopLevelSidebarSection
         label="Pinned"
-        collapsedActivity={NO_COLLAPSED_CHILD_ACTIVITY}
-        collapsedThreads={[{ id: "thread-one" }]}
+        collapsedThreads={[
+          makeSidebarThread({ id: "thread-one", isUnread: false }),
+        ]}
         collapseControl={{ isCollapsed: true, onToggleCollapsed: vi.fn() }}
       >
         <div>Pinned thread</div>
@@ -287,7 +207,9 @@ describe("TopLevelSidebarSection", () => {
     const renderSection = (isCollapsed: boolean) => (
       <TopLevelSidebarSection
         label="Building"
-        collapsedThreads={[{ id: "thread-one" }]}
+        collapsedThreads={[
+          makeSidebarThread({ id: "thread-one", isUnread: false }),
+        ]}
         collapseControl={{ isCollapsed, onToggleCollapsed: vi.fn() }}
       >
         <div>Draft thread</div>

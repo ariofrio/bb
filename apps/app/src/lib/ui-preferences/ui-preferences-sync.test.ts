@@ -73,6 +73,14 @@ function getCachedUiPreferences(
   return client.getQueryData(uiPreferencesQueryOptions().queryKey);
 }
 
+function responseWithout(key: UiPreferenceKey): UiPreferencesResponse {
+  const response = serverResponse();
+  response.preferences = Object.fromEntries(
+    Object.entries(response.preferences).filter(([entry]) => entry !== key),
+  ) as UiPreferencesResponse["preferences"];
+  return response;
+}
+
 function conflict(currentRevision: number): BbHttpError {
   return new BbHttpError({
     body: { code: "ui_preference_conflict", details: { currentRevision } },
@@ -80,6 +88,40 @@ function conflict(currentRevision: number): BbHttpError {
     message: "UI preference changed on another client",
     status: 409,
   });
+}
+
+interface SetInput {
+  expectedRevision: number;
+  key: string;
+  value: unknown;
+}
+
+interface SetResult {
+  key: string;
+  revision: number;
+  value: unknown;
+}
+
+function acceptWrite(input: SetInput): SetResult {
+  return {
+    key: input.key,
+    revision: input.expectedRevision + 1,
+    value: input.value,
+  };
+}
+
+function holdNextWrite(result?: SetResult): () => void {
+  let release: (() => void) | null = null;
+  mocks.set.mockImplementationOnce(
+    (input: SetInput) =>
+      new Promise((resolve) => {
+        release = () => resolve(result ?? acceptWrite(input));
+      }),
+  );
+  return () => {
+    if (release === null) throw new Error("no write is being held");
+    release();
+  };
 }
 
 function createHarness() {
@@ -93,22 +135,20 @@ function createHarness() {
   return { hiddenFooterAtom, modeAtom, orderAtom, queryClient, store };
 }
 
+function startSyncedHarness(cached?: UiPreferencesResponse) {
+  const harness = createHarness();
+  const { queryClient, store } = harness;
+  startUiPreferencesSync({ queryClient, store });
+  if (cached !== undefined) setCachedUiPreferences(harness.queryClient, cached);
+  return harness;
+}
+
 describe("ui preferences sync", () => {
   beforeEach(() => {
     mocks.list.mockReset();
     mocks.set.mockReset();
     mocks.toastError.mockReset();
-    mocks.set.mockImplementation(
-      async (input: {
-        key: string;
-        value: unknown;
-        expectedRevision: number;
-      }) => ({
-        key: input.key,
-        revision: input.expectedRevision + 1,
-        value: input.value,
-      }),
-    );
+    mocks.set.mockImplementation(async (input: SetInput) => acceptWrite(input));
   });
 
   afterEach(() => {
@@ -158,17 +198,116 @@ describe("ui preferences sync", () => {
     expect(remembered).toEqual(["navigation/rail"]);
   });
 
+  it("remembers a preference on this device when the server answers with the value it already has", () => {
+    const queryClient = new QueryClient();
+    const store = createStore();
+    startUiPreferencesSync({ queryClient, store });
+    const remembered: boolean[] = [];
+    let stored: boolean | null = null;
+    const pinnedAtom = createSyncedPreferenceAtom("threadContextCard.pinned", {
+      read: () => stored,
+      write: (value) => {
+        remembered.push(value);
+        stored = value;
+      },
+    });
+
+    reconcileUiPreferences(serverResponse());
+
+    expect(store.get(pinnedAtom)).toBe(true);
+    expect(remembered).toEqual([true]);
+    expect(createStore().get(pinnedAtom)).toBe(true);
+  });
+
+  it("moves a device-only pick to the server when the server is still at its default, and drops it otherwise", async () => {
+    const queryClient = new QueryClient();
+    const store = createStore();
+    startUiPreferencesSync({ queryClient, store });
+    let deviceA: string | null = "image-diff/lfs-images";
+    const diffAtom = createSyncedPreferenceAtom("diff.provider", undefined, {
+      read: () => deviceA,
+      clear: () => {
+        deviceA = null;
+      },
+    });
+    expect(store.get(diffAtom)).toBe("image-diff/lfs-images");
+
+    const atDefault = serverResponse();
+    setCachedUiPreferences(queryClient, atDefault);
+    reconcileUiPreferences(atDefault);
+    await waitForUiPreferenceWrites();
+
+    expect(mocks.set).toHaveBeenCalledWith({
+      expectedRevision: 0,
+      key: "diff.provider",
+      value: "image-diff/lfs-images",
+    });
+    expect(deviceA).toBeNull();
+    expect(store.get(diffAtom)).toBe("image-diff/lfs-images");
+
+    resetUiPreferencesSyncForTest();
+    mocks.set.mockClear();
+    const otherClient = new QueryClient();
+    const otherStore = createStore();
+    startUiPreferencesSync({ queryClient: otherClient, store: otherStore });
+    let deviceB: string | null = "__builtin__";
+    const diffAtomB = createSyncedPreferenceAtom("diff.provider", undefined, {
+      read: () => deviceB,
+      clear: () => {
+        deviceB = null;
+      },
+    });
+    const picked = serverResponse({
+      "diff.provider": { revision: 1, value: "image-diff/lfs-images" },
+    });
+    setCachedUiPreferences(otherClient, picked);
+    reconcileUiPreferences(picked);
+    await waitForUiPreferenceWrites();
+
+    expect(mocks.set).not.toHaveBeenCalled();
+    expect(deviceB).toBeNull();
+    expect(otherStore.get(diffAtomB)).toBe("image-diff/lfs-images");
+  });
+
+  it("keeps another device's pick when it lands between this device's read and its migration write", async () => {
+    const queryClient = new QueryClient();
+    const store = createStore();
+    startUiPreferencesSync({ queryClient, store });
+    let legacy: Record<string, string> | null = { md: "wikilinks/editor" };
+    const openerAtom = createSyncedPreferenceAtom(
+      "fileOpener.byExtension",
+      undefined,
+      {
+        read: () => legacy,
+        clear: () => {
+          legacy = null;
+        },
+      },
+    );
+    const otherDevice = { pdf: "__builtin__" };
+    mocks.set.mockRejectedValueOnce(conflict(1));
+    mocks.list.mockResolvedValue(
+      serverResponse({
+        "fileOpener.byExtension": { revision: 1, value: otherDevice },
+      }),
+    );
+    const atDefault = serverResponse();
+    setCachedUiPreferences(queryClient, atDefault);
+    reconcileUiPreferences(atDefault);
+    await waitForUiPreferenceWrites();
+
+    expect(mocks.set).toHaveBeenCalledTimes(1);
+    expect(store.get(openerAtom)).toEqual(otherDevice);
+  });
+
   it("retains a local section order when the initial cache lacks its entry", () => {
     const { orderAtom, queryClient, store } = createHarness();
     const localOrder = ["threads", "projects", "pinned"];
     store.set(orderAtom, localOrder);
-    const response = serverResponse();
-    response.preferences = Object.fromEntries(
-      Object.entries(response.preferences).filter(
-        ([key]) => key !== "sidebar.sectionOrder",
-      ),
-    ) as UiPreferencesResponse["preferences"];
-    setCachedUiPreferences(queryClient, response);
+    setCachedUiPreferences(
+      queryClient,
+      responseWithout("sidebar.sectionOrder"),
+    );
 
     startUiPreferencesSync({ queryClient, store });
 
@@ -177,15 +316,9 @@ describe("ui preferences sync", () => {
   });
 
   it("keeps edits local without an error notification when the server lacks the entry", async () => {
-    const { orderAtom, queryClient, store } = createHarness();
-    startUiPreferencesSync({ queryClient, store });
-    const response = serverResponse();
-    response.preferences = Object.fromEntries(
-      Object.entries(response.preferences).filter(
-        ([key]) => key !== "sidebar.sectionOrder",
-      ),
-    ) as UiPreferencesResponse["preferences"];
-    setCachedUiPreferences(queryClient, response);
+    const { orderAtom, store } = startSyncedHarness(
+      responseWithout("sidebar.sectionOrder"),
+    );
 
     store.set(orderAtom, ["threads"]);
     await waitForUiPreferenceWrites();
@@ -197,17 +330,13 @@ describe("ui preferences sync", () => {
   });
 
   it("records an acknowledged write after its cached entry disappears", async () => {
-    const { orderAtom, queryClient, store } = createHarness();
-    startUiPreferencesSync({ queryClient, store });
-    setCachedUiPreferences(queryClient, serverResponse());
-    const response = serverResponse();
-    response.preferences = Object.fromEntries(
-      Object.entries(response.preferences).filter(
-        ([key]) => key !== "sidebar.sectionOrder",
-      ),
-    ) as UiPreferencesResponse["preferences"];
-    mocks.set.mockImplementationOnce(async (input) => {
-      setCachedUiPreferences(queryClient, response);
+    const { orderAtom, queryClient, store } =
+      startSyncedHarness(serverResponse());
+    mocks.set.mockImplementationOnce(async (input: SetInput) => {
+      setCachedUiPreferences(
+        queryClient,
+        responseWithout("sidebar.sectionOrder"),
+      );
       return { key: input.key, revision: 1, value: input.value };
     });
 
@@ -247,9 +376,7 @@ describe("ui preferences sync", () => {
   });
 
   it("persists an explicit choice of the current default", async () => {
-    const { modeAtom, queryClient, store } = createHarness();
-    startUiPreferencesSync({ queryClient, store });
-    setCachedUiPreferences(queryClient, serverResponse());
+    const { modeAtom, store } = startSyncedHarness(serverResponse());
     store.set(modeAtom, "chronological");
     await waitForUiPreferenceWrites();
     expect(mocks.set).toHaveBeenCalledWith({
@@ -260,10 +387,7 @@ describe("ui preferences sync", () => {
   });
 
   it("writes with the cached revision and uses the saved revision for subsequent writes", async () => {
-    const { orderAtom, queryClient, store } = createHarness();
-    startUiPreferencesSync({ queryClient, store });
-    setCachedUiPreferences(
-      queryClient,
+    const { orderAtom, store } = startSyncedHarness(
       serverResponse({
         "sidebar.sectionOrder": {
           revision: 3,
@@ -321,8 +445,7 @@ describe("ui preferences sync", () => {
   });
 
   it("fetches the current revision when nothing is cached", async () => {
-    const { modeAtom, queryClient, store } = createHarness();
-    startUiPreferencesSync({ queryClient, store });
+    const { modeAtom, store } = startSyncedHarness();
     mocks.list.mockResolvedValueOnce(
       serverResponse({
         "sidebar.organizationMode": { revision: 5, value: "project" },
@@ -339,10 +462,7 @@ describe("ui preferences sync", () => {
   });
 
   it("retries a plain value write with the fresh revision after a conflict", async () => {
-    const { modeAtom, queryClient, store } = createHarness();
-    startUiPreferencesSync({ queryClient, store });
-    setCachedUiPreferences(
-      queryClient,
+    const { modeAtom, store } = startSyncedHarness(
       serverResponse({
         "sidebar.organizationMode": { revision: 1, value: "project" },
       }),
@@ -364,10 +484,7 @@ describe("ui preferences sync", () => {
   });
 
   it("adopts the server value when the retry also conflicts", async () => {
-    const { modeAtom, queryClient, store } = createHarness();
-    startUiPreferencesSync({ queryClient, store });
-    setCachedUiPreferences(
-      queryClient,
+    const { modeAtom, store } = startSyncedHarness(
       serverResponse({
         "sidebar.organizationMode": { revision: 1, value: "project" },
       }),
@@ -394,26 +511,12 @@ describe("ui preferences sync", () => {
   });
 
   it("coalesces writes issued while one is in flight and skips reconcile meanwhile", async () => {
-    const { modeAtom, queryClient, store } = createHarness();
-    startUiPreferencesSync({ queryClient, store });
-    setCachedUiPreferences(
-      queryClient,
+    const { modeAtom, store } = startSyncedHarness(
       serverResponse({
         "sidebar.organizationMode": { revision: 1, value: "project" },
       }),
     );
-    let releaseFirst: (() => void) | null = null;
-    mocks.set.mockImplementationOnce(
-      (input: { value: unknown; expectedRevision: number; key: string }) =>
-        new Promise((resolve) => {
-          releaseFirst = () =>
-            resolve({
-              key: input.key,
-              revision: input.expectedRevision + 1,
-              value: input.value,
-            });
-        }),
-    );
+    const releaseFirst = holdNextWrite();
     store.set(modeAtom, "machine");
     store.set(modeAtom, "project");
     store.set(modeAtom, "chronological");
@@ -424,7 +527,7 @@ describe("ui preferences sync", () => {
     );
     expect(store.get(modeAtom)).toBe("chronological");
     await vi.waitFor(() => expect(mocks.set).toHaveBeenCalledTimes(1));
-    releaseFirst!();
+    releaseFirst();
     await waitForUiPreferenceWrites();
     expect(mocks.set).toHaveBeenCalledTimes(2);
     expect(mocks.set).toHaveBeenLastCalledWith({
@@ -436,10 +539,7 @@ describe("ui preferences sync", () => {
   });
 
   it("composes functional updates queued behind an in-flight write into one request", async () => {
-    const { hiddenFooterAtom, queryClient, store } = createHarness();
-    startUiPreferencesSync({ queryClient, store });
-    setCachedUiPreferences(
-      queryClient,
+    const { hiddenFooterAtom, store } = startSyncedHarness(
       serverResponse({
         "sidebar.hiddenFooterItems": { revision: 1, value: [] },
       }),
@@ -466,10 +566,7 @@ describe("ui preferences sync", () => {
   });
 
   it("skips a write whose value already matches the server", async () => {
-    const { modeAtom, queryClient, store } = createHarness();
-    startUiPreferencesSync({ queryClient, store });
-    setCachedUiPreferences(
-      queryClient,
+    const { modeAtom, store } = startSyncedHarness(
       serverResponse({
         "sidebar.organizationMode": { revision: 1, value: "machine" },
       }),
@@ -479,48 +576,81 @@ describe("ui preferences sync", () => {
     expect(mocks.set).not.toHaveBeenCalled();
   });
 
-  it("toasts once and invalidates the query on a non-conflict failure", async () => {
-    const { modeAtom, queryClient, store } = createHarness();
-    startUiPreferencesSync({ queryClient, store });
-    setCachedUiPreferences(
-      queryClient,
+  it("toasts once for failed UI preference writes and invalidates the query", async () => {
+    const { modeAtom, queryClient, store } = startSyncedHarness(
       serverResponse({
         "sidebar.organizationMode": { revision: 1, value: "project" },
       }),
     );
+    const collapsedSectionsAtom = createSyncedPreferenceAtom(
+      "infoPanel.collapsedSections",
+    );
     const invalidate = vi.spyOn(queryClient, "invalidateQueries");
     mocks.set.mockRejectedValueOnce(new Error("offline"));
-    store.set(modeAtom, "machine");
+    store.set(collapsedSectionsAtom, ["commits"]);
     await waitForUiPreferenceWrites();
     mocks.set.mockRejectedValueOnce(new Error("offline"));
     store.set(modeAtom, "chronological");
     await waitForUiPreferenceWrites();
     expect(mocks.toastError).toHaveBeenCalledTimes(1);
+    expect(mocks.toastError).toHaveBeenCalledWith(
+      "Couldn’t sync UI preferences",
+      {
+        description: "offline",
+      },
+    );
     expect(invalidate).toHaveBeenCalledTimes(2);
+    expect(store.get(collapsedSectionsAtom)).toEqual(["commits"]);
     expect(store.get(modeAtom)).toBe("chronological");
   });
 
-  it("does not let a delayed write response roll back a newer cached revision", async () => {
-    const { modeAtom, queryClient, store } = createHarness();
-    startUiPreferencesSync({ queryClient, store });
-    setCachedUiPreferences(
-      queryClient,
+  it("describes a failed UI preference write by the server's reason, not its HTTP status", async () => {
+    const { modeAtom, store } = startSyncedHarness(
       serverResponse({
         "sidebar.organizationMode": { revision: 1, value: "project" },
       }),
     );
-    let release: (() => void) | null = null;
-    mocks.set.mockImplementationOnce(
-      (input: { value: unknown; expectedRevision: number; key: string }) =>
-        new Promise((resolve) => {
-          release = () =>
-            resolve({
-              key: input.key,
-              revision: input.expectedRevision + 1,
-              value: input.value,
-            });
-        }),
+    mocks.set.mockRejectedValueOnce(
+      new BbHttpError({
+        status: 500,
+        code: "internal_error",
+        message: "Database is locked",
+        body: { code: "internal_error", message: "Database is locked" },
+      }),
     );
+    store.set(modeAtom, "chronological");
+    await waitForUiPreferenceWrites();
+    expect(mocks.toastError).toHaveBeenCalledWith(
+      "Couldn’t sync UI preferences",
+      { description: "Database is locked" },
+    );
+  });
+
+  it("says the server is unreachable when a UI preference write cannot connect", async () => {
+    const { modeAtom, store } = startSyncedHarness(
+      serverResponse({
+        "sidebar.organizationMode": { revision: 1, value: "project" },
+      }),
+    );
+    mocks.set.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    store.set(modeAtom, "chronological");
+    await waitForUiPreferenceWrites();
+    expect(mocks.toastError).toHaveBeenCalledWith(
+      "Couldn’t sync UI preferences",
+      {
+        description:
+          "Could not reach the server. Check that it is running and try again.",
+      },
+    );
+  });
+
+  it("does not let a delayed write response roll back a newer cached revision", async () => {
+    const { modeAtom, queryClient, store } = startSyncedHarness(
+      serverResponse({
+        "sidebar.organizationMode": { revision: 1, value: "project" },
+      }),
+    );
+    const release = holdNextWrite();
     store.set(modeAtom, "machine");
     await vi.waitFor(() => expect(mocks.set).toHaveBeenCalledTimes(1));
     const newer = serverResponse({
@@ -529,7 +659,7 @@ describe("ui preferences sync", () => {
     setCachedUiPreferences(queryClient, newer);
     reconcileUiPreferences(newer);
     expect(store.get(modeAtom)).toBe("machine");
-    release!();
+    release();
     await waitForUiPreferenceWrites();
     expect(
       getCachedUiPreferences(queryClient)?.preferences[
@@ -540,28 +670,17 @@ describe("ui preferences sync", () => {
   });
 
   it("re-applies every queued functional update when their write conflicts", async () => {
-    const { hiddenFooterAtom, queryClient, store } = createHarness();
-    startUiPreferencesSync({ queryClient, store });
-    setCachedUiPreferences(
-      queryClient,
+    const { hiddenFooterAtom, store } = startSyncedHarness(
       serverResponse({
         "sidebar.hiddenFooterItems": { revision: 1, value: [] },
       }),
     );
-    let releaseFirst: (() => void) | null = null;
-    mocks.set
-      .mockImplementationOnce(
-        () =>
-          new Promise((resolve) => {
-            releaseFirst = () =>
-              resolve({
-                key: "sidebar.hiddenFooterItems",
-                revision: 2,
-                value: ["prj_a"],
-              });
-          }),
-      )
-      .mockRejectedValueOnce(conflict(3));
+    const releaseFirst = holdNextWrite({
+      key: "sidebar.hiddenFooterItems",
+      revision: 2,
+      value: ["prj_a"],
+    });
+    mocks.set.mockRejectedValueOnce(conflict(3));
     mocks.list.mockResolvedValueOnce(
       serverResponse({
         "sidebar.hiddenFooterItems": {
@@ -574,7 +693,7 @@ describe("ui preferences sync", () => {
     await vi.waitFor(() => expect(mocks.set).toHaveBeenCalledTimes(1));
     store.set(hiddenFooterAtom, (current) => [...current, "prj_b"]);
     store.set(hiddenFooterAtom, (current) => [...current, "prj_c"]);
-    releaseFirst!();
+    releaseFirst();
     await waitForUiPreferenceWrites();
     expect(mocks.set).toHaveBeenCalledTimes(3);
     expect(mocks.set).toHaveBeenNthCalledWith(2, {
@@ -616,10 +735,7 @@ describe("ui preferences sync", () => {
   });
 
   it("applies a queued functional update on top of a conflicting in-flight write", async () => {
-    const { orderAtom, queryClient, store } = createHarness();
-    startUiPreferencesSync({ queryClient, store });
-    setCachedUiPreferences(
-      queryClient,
+    const { orderAtom, store } = startSyncedHarness(
       serverResponse({
         "sidebar.sectionOrder": { revision: 1, value: ["remote"] },
       }),
@@ -698,26 +814,16 @@ describe("ui preferences sync", () => {
   });
 
   it("reconciles the mirror to the cached entry once the pending write settles", async () => {
-    const { hiddenFooterAtom, queryClient, store } = createHarness();
-    startUiPreferencesSync({ queryClient, store });
-    setCachedUiPreferences(
-      queryClient,
+    const { hiddenFooterAtom, queryClient, store } = startSyncedHarness(
       serverResponse({
         "sidebar.hiddenFooterItems": { revision: 1, value: [] },
       }),
     );
-    let release: (() => void) | null = null;
-    mocks.set.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          release = () =>
-            resolve({
-              key: "sidebar.hiddenFooterItems",
-              revision: 2,
-              value: [],
-            });
-        }),
-    );
+    const release = holdNextWrite({
+      key: "sidebar.hiddenFooterItems",
+      revision: 2,
+      value: [],
+    });
     store.set(hiddenFooterAtom, (current) => [...current, "deleted"]);
     await vi.waitFor(() => expect(mocks.set).toHaveBeenCalledTimes(1));
     const broadcast = serverResponse({
@@ -726,7 +832,7 @@ describe("ui preferences sync", () => {
     setCachedUiPreferences(queryClient, broadcast);
     reconcileUiPreferences(broadcast);
     expect(store.get(hiddenFooterAtom)).toEqual(["deleted"]);
-    release!();
+    release();
     await waitForUiPreferenceWrites();
     expect(store.get(hiddenFooterAtom)).toEqual([]);
     expect(mocks.list).not.toHaveBeenCalled();

@@ -58,6 +58,8 @@ function readyProviderStates(providerId: string): SystemProviderStatesResponse {
         canUpdate: false,
         loginCommand: null,
         localLoginCommand: null,
+        internal_DO_NOT_USE_guidedSignIn: false,
+        internal_DO_NOT_USE_setupGuidePlanLabel: null,
       },
     ],
   };
@@ -335,7 +337,7 @@ afterEach(() => {
 });
 
 describe("useThreadCreationOptions", () => {
-  it("keeps an unprobed selection without reasoning choices until its actual ladder arrives", async () => {
+  it("reports reasoning as loading for an unprobed selection until its actual ladder arrives", async () => {
     const discovery = createDeferredPromise<SystemExecutionOptionsResponse>();
     const catalog = executionOptionsResponse();
     const unknown = {
@@ -371,10 +373,12 @@ describe("useThreadCreationOptions", () => {
     );
     expect(result.current.selectedModel).toBe("global-model");
     expect(result.current.reasoningOptions).toEqual([]);
+    expect(result.current.isLoadingReasoning).toBe(true);
     await act(async () => discovery.resolve(catalog));
     await waitFor(() =>
       expect(result.current.reasoningOptions.length).toBeGreaterThan(0),
     );
+    expect(result.current.isLoadingReasoning).toBe(false);
     expect(result.current.selectedModel).toBe("global-model");
   });
 
@@ -418,6 +422,7 @@ describe("useThreadCreationOptions", () => {
       ).toBe("success"),
     );
     expect(result.current.reasoningOptions).toEqual([]);
+    expect(result.current.isLoadingReasoning).toBe(false);
     await act(async () => {
       queryClient.setQueryData(
         systemExecutionOptionsQueryKey(routing),
@@ -1090,38 +1095,6 @@ describe("useThreadCreationOptions", () => {
     });
   });
 
-  it("preserves a model's nested provider route for the picker", async () => {
-    const response = executionOptionsResponse();
-    const firstModel = response.models[0];
-    if (!firstModel) throw new Error("Expected a model fixture");
-    vi.mocked(sdk.system.executionOptions).mockResolvedValue({
-      ...response,
-      models: [
-        { ...firstModel, routeProviderId: "openai-codex" },
-        ...response.models.slice(1),
-      ],
-    });
-    const { wrapper } = createQueryClientTestHarness();
-
-    const { result } = renderHook(
-      () =>
-        useThreadCreationOptions({
-          scope: "component-local",
-          initialProviderId: GLOBAL_PROVIDER_ID,
-          initialModel: "global-model",
-        }),
-      { wrapper },
-    );
-
-    await waitFor(() => {
-      expect(result.current.modelOptions[0]).toEqual({
-        value: "global-model",
-        label: "Global Model",
-        routeProviderId: "openai-codex",
-      });
-    });
-  });
-
   it("routes root-composer provider discovery through the selected project host", async () => {
     window.localStorage.setItem("bb.promptbox.provider", GLOBAL_PROVIDER_ID);
     window.localStorage.setItem(
@@ -1162,10 +1135,13 @@ describe("useThreadCreationOptions", () => {
         useThreadCreationOptions({
           scope: "new-thread",
           preferenceProjectId: PROJECT_ID,
-          resolveProviderRouting: (value) =>
-            value === "provider:project-checkout"
-              ? { hostId: "project-host" }
-              : {},
+          resolveProviderRouting: (value) => ({
+            query:
+              value === "provider:project-checkout"
+                ? { hostId: "project-host" }
+                : {},
+            newMachine: false,
+          }),
           initialProviderId: "initial-provider",
           initialModel: "initial-model",
           initialServiceTier: "fast",
@@ -1296,6 +1272,59 @@ describe("useThreadCreationOptions", () => {
       ).toBe(true);
     });
     resolveExecutionOptions!(executionOptionsResponse());
+  });
+
+  it("ignores the primary host permission ceiling when routing targets a new machine", async () => {
+    vi.mocked(sdk.system.executionOptions).mockResolvedValue({
+      ...executionOptionsResponse(),
+      permissionCeiling: "accept-edits",
+    });
+    setProjectScopedValue("bb.promptbox.environment", "provider:cloud-sandbox");
+    const { wrapper, queryClient } = createQueryClientTestHarness();
+    queryClient.setQueryData(hostsQueryKey(), [
+      {
+        id: "primary-host",
+        name: "primary",
+        type: "persistent",
+        status: "connected",
+        maxPermissionMode: "accept-edits",
+        lastSeenAt: null,
+        lastRejectedProtocolVersion: null,
+        createdAt: 0,
+        updatedAt: 0,
+      },
+    ]);
+
+    const { result } = renderHook(
+      () =>
+        useThreadCreationOptions({
+          scope: "new-thread",
+          preferenceProjectId: PROJECT_ID,
+          initialProviderId: GLOBAL_PROVIDER_ID,
+          initialModel: "global-model",
+          initialPermissionMode: "full",
+          resolveProviderRouting: (value) => ({
+            query: {},
+            newMachine: value === "provider:cloud-sandbox",
+          }),
+        }),
+      { wrapper },
+    );
+
+    await waitFor(() => {
+      expect(result.current.permissionModeIsVerified).toBe(true);
+    });
+    expect(
+      result.current.permissionModeOptions.map((option) => [
+        option.value,
+        option.disabled ?? false,
+      ]),
+    ).toEqual([
+      ["accept-edits", false],
+      ["auto", false],
+      ["full", false],
+    ]);
+    expect(result.current.permissionMode).toBe("full");
   });
 
   it("persists new-thread environment selection under the project key", () => {
@@ -1442,7 +1471,10 @@ describe("useThreadCreationOptions", () => {
             scope: "new-thread",
             preferenceProjectId: PROJECT_ID,
             catalogProjectId: PROJECT_ID,
-            resolveProviderRouting: () => routing,
+            resolveProviderRouting: () => ({
+              query: routing,
+              newMachine: false,
+            }),
             initialProviderId: "pi",
             initialModel: "anthropic/opus",
             initialReasoningLevel: "medium",
@@ -1706,22 +1738,6 @@ describe("useThreadCreationOptions", () => {
     });
   });
 
-  it("lets the server resolve the catalog default when no selection exists", async () => {
-    const { wrapper } = createQueryClientTestHarness();
-
-    renderHook(() => useThreadCreationOptions(), { wrapper });
-
-    await waitFor(() => {
-      expect(sdk.system.executionOptions).toHaveBeenCalledWith(
-        expect.objectContaining({
-          environmentId: undefined,
-          hostId: undefined,
-          providerId: undefined,
-        }),
-      );
-    });
-  });
-
   it("latches the initial ready provider instead of resolving it again after a machine switch", async () => {
     window.localStorage.setItem(
       "bb.promptbox.environment",
@@ -1738,12 +1754,15 @@ describe("useThreadCreationOptions", () => {
         useThreadCreationOptions({
           scope: "new-thread",
           preferReadyProviderWhenUnset: true,
-          resolveProviderRouting: (value) =>
-            value === "provider:project-checkout"
-              ? { hostId: "remote-host" }
-              : value === "provider:git-worktree"
-                ? { hostId: "second-host" }
-                : {},
+          resolveProviderRouting: (value) => ({
+            query:
+              value === "provider:project-checkout"
+                ? { hostId: "remote-host" }
+                : value === "provider:git-worktree"
+                  ? { hostId: "second-host" }
+                  : {},
+            newMachine: false,
+          }),
         }),
       { wrapper },
     );
@@ -1823,6 +1842,43 @@ describe("useThreadCreationOptions", () => {
         }),
       ),
     ).toBeNull();
+  });
+
+  it("sends the fallback provider it shows when the stored provider is no longer offered", async () => {
+    window.localStorage.setItem("bb.promptbox.provider", "removed-provider");
+    window.localStorage.setItem(
+      `bb.promptbox.model-${GLOBAL_PROVIDER_ID}-1`,
+      "global-remembered",
+    );
+    vi.mocked(sdk.system.executionOptions).mockImplementation(async (args) =>
+      args?.providerId === "removed-provider"
+        ? {
+            ...executionOptionsResponse(),
+            models: [],
+            selectedOnlyModels: [],
+          }
+        : providerExecutionOptionsResponse(args?.providerId),
+    );
+    const { wrapper } = createQueryClientTestHarness();
+
+    const { result } = renderHook(
+      () =>
+        useThreadCreationOptions({
+          scope: "new-thread",
+          initialProviderId: PROJECT_PROVIDER_ID,
+          initialModel: "project-remembered",
+        }),
+      { wrapper },
+    );
+
+    await waitFor(() => {
+      expect(result.current.selectedProviderId).toBe(GLOBAL_PROVIDER_ID);
+      expect(result.current.selectedModel).toBe("global-remembered");
+      expect(result.current.executionInputSources).toMatchObject({
+        providerId: "client-preference",
+        model: "client-preference",
+      });
+    });
   });
 
   it("routes reusable root-composer worktrees through their environment", async () => {
